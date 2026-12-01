@@ -25,14 +25,14 @@
 #include <setupapi.h>
 
 #ifdef _MSC_VER
-    #pragma comment(lib, "winhttp.lib")
-    #pragma comment(lib, "crypt32.lib")
-    #pragma comment(lib, "cabinet.lib")
-    #pragma comment(lib, "advapi32.lib")
-    #pragma comment(lib, "ncrypt.lib")
-    #pragma comment(lib, "tbs.lib")
-    #pragma comment(lib, "bcrypt.lib")
-    #pragma comment(lib, "wintrust.lib")
+#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "cabinet.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "ncrypt.lib")
+#pragma comment(lib, "tbs.lib")
+#pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "wintrust.lib")
 #endif
 
 #ifndef STATUS_SUCCESS
@@ -57,6 +57,22 @@
 
 #ifndef NCRYPT_PCP_EKCERT_PROPERTY
 #define NCRYPT_PCP_EKCERT_PROPERTY L"PCP_EKCERT"
+#endif
+
+#ifndef szOID_RSAES_OAEP
+#define szOID_RSAES_OAEP "1.2.840.113549.1.1.7"
+#endif
+
+#ifndef BCRYPT_ECDH_P521_ALGORITHM
+#define BCRYPT_ECDH_P521_ALGORITHM L"ECDH_P521"
+#endif
+
+#ifndef BCRYPT_ECDH_PUBLIC_P521_MAGIC
+#define BCRYPT_ECDH_PUBLIC_P521_MAGIC 0x354B4345
+#endif
+
+#ifndef BCRYPT_ECDSA_PUBLIC_P521_MAGIC
+#define BCRYPT_ECDSA_PUBLIC_P521_MAGIC 0x35534345
 #endif
 
 #ifndef _O_RDONLY
@@ -124,24 +140,49 @@
 #define TPM_CC_NV_ReadPublic       0x00000169
 #define TPM_CC_NV_Read             0x0000014E
 #define TPM_CC_Quote               0x00000158
+#define TPM_CC_PCR_Read            0x0000017E
 #define TPM_CC_PCR_Extend          0x00000182
 #define TPM_CC_PCR_Reset           0x0000013D
 
+#define TPM_CAP_HANDLES            0x00000001
+#define TPM_CAP_PCRS               0x00000005
+#define TPM_CAP_TPM_PROPERTIES     0x00000006
+
+#define TPM_PT_FAMILY_INDICATOR    0x00000100
+#define TPM_PT_MANUFACTURER        0x00000105
+#define TPM_PT_VENDOR_STRING_1     0x00000106
+#define TPM_PT_VENDOR_STRING_2     0x00000107
+#define TPM_PT_VENDOR_STRING_3     0x00000108
+#define TPM_PT_VENDOR_STRING_4     0x00000109
+#define TPM_PT_VENDOR_TPM_TYPE     0x0000010A
+#define TPM_PT_FIRMWARE_VERSION_1  0x0000010B
+#define TPM_PT_FIRMWARE_VERSION_2  0x0000010C
+
 #define TPM_ALG_RSA                0x0001
+#define TPM_ALG_SHA1               0x0004
+#define TPM_ALG_AES                0x0006
 
 #ifndef TPM_ALG_SHA256
-#define TPM_ALG_SHA256         0x000B
+#define TPM_ALG_SHA256             0x000B
 #endif
 
+#define TPM_ALG_SHA384             0x000C
+#define TPM_ALG_SHA512             0x000D
 #define TPM_ALG_NULL               0x0010
 #define TPM_ALG_RSASSA             0x0014
 #define TPM_ALG_ECC                0x0023
+#define TPM_ALG_CFB                0x0043
 #define TPM_SE_POLICY              0x01
+
+#define TPM_ECC_NIST_P256          0x0003
+#define TPM_ECC_NIST_P384          0x0004
+#define TPM_ECC_NIST_P521          0x0005
 
 #define TCG_ET_NO_ACTION                    0x00000003U
 #define TCG_ET_SEPARATOR                    0x00000004U
 #define TCG_ET_ACTION                       0x00000005U
 #define TCG_ET_EFI_VARIABLE_DRIVER_CONFIG   0x80000001U
+#define TCG_ET_EFI_VARIABLE_BOOT            0x80000002U
 #define TCG_ET_EFI_ACTION                   0x80000007U
 #define TCG_ET_EFI_PLATFORM_FIRMWARE_BLOB   0x80000008U
 #define TCG_ET_EFI_PLATFORM_FIRMWARE_BLOB2  0x8000000AU
@@ -256,6 +297,34 @@ typedef struct {
 } TPMINFO;
 
 typedef struct {
+    BOOL hasDirectCap;
+    DWORD manufacturerId;
+    char manufacturerIdText[8];
+    char vendorString[32];
+    DWORD vendorTpmType;
+    BOOL hasAcpiTpm2Table;
+    UINT16 acpiPlatformClass;
+    UINT32 acpiStartMethod;
+    BOOL pnpDiscreteIndicator;
+    char pnpHardwareIds[512];
+} TPM_HARDWARE_IDENTITY;
+
+typedef struct {
+    BOOL sha1AllocatedInTpm;
+    BOOL sha256AllocatedInTpm;
+    BOOL sha1ReadableViaPcrRead;
+    BOOL sha1Quoted;
+    BOOL sha256Quoted;
+    BOOL sha1RefusedInQuote;
+    BOOL quoteSignatureValid;
+    BOOL quoteMatchesHardwarePcrs;
+    BYTE hwSha1[24][20];
+    BOOL hwSha1Valid[24];
+    BYTE hwSha256[24][32];
+    BOOL hwSha256Valid[24];
+} TPM_QUOTE_VERIFICATION_RESULT;
+
+typedef struct {
     const BYTE* data;
     DWORD size;
     DWORD pos;
@@ -355,7 +424,9 @@ PCCERT_CONTEXT find_valid_issuer_in_store(HCERTSTORE store, PCCERT_CONTEXT subje
 BOOL build_cab_trust_stores(HCERTSTORE hCabStore, HCERTSTORE* outRoots, HCERTSTORE* outIntermediates, DWORD* outRootCount, DWORD* outIntermediateCount);
 BOOL export_cert_public_key_blob(PCCERT_CONTEXT cert, BYTE** outBlob, DWORD* outBlobSize);
 BOOL ekpub_matches_cert(PCCERT_CONTEXT cert, const BYTE* ekPub, DWORD ekPubSize);
+BOOL calculate_sha1(const uint8_t* data, uint32_t size, uint8_t outDigest[20]);
 BOOL calculate_sha256(const uint8_t* data, uint32_t size, uint8_t outDigest[32]);
+BOOL calculate_sha384(const uint8_t* data, uint32_t size, uint8_t outDigest[48]);
 BOOL sha256_hex(const BYTE* data, DWORD size, char outHex[65]);
 BOOL check_issuer_basic_constraints_and_key_usage(PCCERT_CONTEXT cert);
 BOOL check_cert_revocation(PCCERT_CONTEXT cert);
@@ -365,7 +436,12 @@ BOOL get_ek_cert_store_from_nvram(HCERTSTORE* out_store);
 BOOL get_pcp_ek_cert_store(NCRYPT_PROV_HANDLE hProv, HCERTSTORE* outStore);
 void add_all_certs_from_buffer(HCERTSTORE h_store, const BYTE* data, DWORD size);
 BOOL build_candidate_issuer_store(HCERTSTORE h_cab_store, HCERTSTORE h_ek_store, HCERTSTORE* out_store);
+BOOL tpm_find_matching_ek_pub(PCCERT_CONTEXT ekCert, BYTE** outEkPub, DWORD* outEkPubSize);
+BOOL tpm_compute_amd_ek_lookup_hashes(const BYTE* ekPub, DWORD ekPubSize, char outHex64[65], char outHex32[33]);
 BOOL tpm_generate_quote_and_verify(TBS_HCONTEXT hTbsContext, PCCERT_CONTEXT ekCert, const BYTE* expectedPcrDigest, BOOL* outQuoteVerified);
+BOOL tpm_quote_and_read_pcrs_0_7(TBS_HCONTEXT hTbsContext, PCCERT_CONTEXT ekCert, TPM_QUOTE_VERIFICATION_RESULT* outRes);
+BOOL tpm_read_hardware_identity(TPM_HARDWARE_IDENTITY* outId);
+BOOL check_and_restrict_dedicated_tpm(PCCERT_CONTEXT ekLeaf, const TPM_HARDWARE_IDENTITY* hwId);
 
 BOOL detect_tpm_passthrough(PCCERT_CONTEXT ekCert);
 

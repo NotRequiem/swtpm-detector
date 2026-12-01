@@ -220,9 +220,9 @@ static BOOL parse_tpm2b_public_rsa(const BYTE* tpm2b, DWORD tpm2b_size, UINT32* 
     p.read_pos += auth_policy_size;
 
     if (p.read_pos >= max_end) return FALSE;
-    if (read_16(&p) != 0x0010) { read_16(&p); read_16(&p); }
+    if (read_16(&p) != TPM_ALG_NULL) { read_16(&p); read_16(&p); }
     if (p.read_pos >= max_end) return FALSE;
-    if (read_16(&p) != 0x0010) { read_16(&p); }
+    if (read_16(&p) != TPM_ALG_NULL) { read_16(&p); }
 
     if (p.read_pos + 6 > max_end) return FALSE;
     read_16(&p);
@@ -243,8 +243,20 @@ static BOOL parse_tpm2b_public_rsa(const BYTE* tpm2b, DWORD tpm2b_size, UINT32* 
     return TRUE;
 }
 
-static BOOL parse_tpm2b_public_ecc(const BYTE* tpm2b, DWORD tpm2b_size, UINT16* out_curve_id, BYTE** out_x, UINT16* out_x_size, BYTE** out_y, UINT16* out_y_size) {
+static BOOL parse_tpm2b_public_ecc_ex(
+    const BYTE* tpm2b,
+    DWORD tpm2b_size,
+    UINT16* out_name_alg,
+    UINT16* out_sym_bits,
+    UINT16* out_curve_id,
+    BYTE** out_x,
+    UINT16* out_x_size,
+    BYTE** out_y,
+    UINT16* out_y_size)
+{
     if (!tpm2b || tpm2b_size < 12 || !out_curve_id || !out_x || !out_x_size || !out_y || !out_y_size) return FALSE;
+    if (out_name_alg) *out_name_alg = 0;
+    if (out_sym_bits) *out_sym_bits = 128;
     *out_curve_id = 0;
     *out_x = NULL;
     *out_x_size = 0;
@@ -259,40 +271,58 @@ static BOOL parse_tpm2b_public_ecc(const BYTE* tpm2b, DWORD tpm2b_size, UINT16* 
 
     if (read_16(&p) != TPM_ALG_ECC) return FALSE;
 
-    read_16(&p); read_32(&p);
+    UINT16 name_alg = read_16(&p);
+    if (out_name_alg) *out_name_alg = name_alg;
+    read_32(&p);
     UINT16 auth_policy_size = read_16(&p);
     if (p.size - p.read_pos < auth_policy_size || p.read_pos + auth_policy_size > max_end) return FALSE;
     p.read_pos += auth_policy_size;
 
     if (p.read_pos >= max_end) return FALSE;
-    if (read_16(&p) != 0x0010) { read_16(&p); read_16(&p); }
+    if (read_16(&p) != TPM_ALG_NULL) {
+        UINT16 sym_bits = read_16(&p);
+        read_16(&p);
+        if (out_sym_bits && (sym_bits == 128 || sym_bits == 256)) {
+            *out_sym_bits = sym_bits;
+        }
+    }
     if (p.read_pos >= max_end) return FALSE;
-    if (read_16(&p) != 0x0010) { read_16(&p); }
+    if (read_16(&p) != TPM_ALG_NULL) { read_16(&p); }
 
     if (p.read_pos + 4 > max_end) return FALSE;
     UINT16 curve_id = read_16(&p);
-    if (read_16(&p) != 0x0010) { read_16(&p); }
+    if (read_16(&p) != TPM_ALG_NULL) { read_16(&p); }
+
+    UINT16 expected_coord_len = 0;
+    if (curve_id == TPM_ECC_NIST_P256) expected_coord_len = 32;
+    else if (curve_id == TPM_ECC_NIST_P384) expected_coord_len = 48;
+    else if (curve_id == TPM_ECC_NIST_P521) expected_coord_len = 66;
+    if (expected_coord_len == 0) return FALSE;
 
     if (p.read_pos + 2 > max_end) return FALSE;
-    UINT16 x_size = read_16(&p);
-    if (x_size == 0 || p.read_pos + x_size > max_end) return FALSE;
-    BYTE* x = (BYTE*)malloc(x_size);
+    UINT16 raw_x_size = read_16(&p);
+    if (raw_x_size == 0 || raw_x_size > expected_coord_len || p.read_pos + raw_x_size > max_end) return FALSE;
+    BYTE* x = (BYTE*)calloc(1, expected_coord_len);
     if (!x) return FALSE;
-    read_buf(&p, x, x_size);
+    read_buf(&p, x + (expected_coord_len - raw_x_size), raw_x_size);
 
     if (p.read_pos + 2 > max_end) { free(x); return FALSE; }
-    UINT16 y_size = read_16(&p);
-    if (y_size == 0 || p.read_pos + y_size > max_end) { free(x); return FALSE; }
-    BYTE* y = (BYTE*)malloc(y_size);
+    UINT16 raw_y_size = read_16(&p);
+    if (raw_y_size == 0 || raw_y_size > expected_coord_len || p.read_pos + raw_y_size > max_end) { free(x); return FALSE; }
+    BYTE* y = (BYTE*)calloc(1, expected_coord_len);
     if (!y) { free(x); return FALSE; }
-    read_buf(&p, y, y_size);
+    read_buf(&p, y + (expected_coord_len - raw_y_size), raw_y_size);
 
     *out_curve_id = curve_id;
     *out_x = x;
-    *out_x_size = x_size;
+    *out_x_size = expected_coord_len;
     *out_y = y;
-    *out_y_size = y_size;
+    *out_y_size = expected_coord_len;
     return TRUE;
+}
+
+static BOOL parse_tpm2b_public_ecc(const BYTE* tpm2b, DWORD tpm2b_size, UINT16* out_curve_id, BYTE** out_x, UINT16* out_x_size, BYTE** out_y, UINT16* out_y_size) {
+    return parse_tpm2b_public_ecc_ex(tpm2b, tpm2b_size, NULL, NULL, out_curve_id, out_x, out_x_size, out_y, out_y_size);
 }
 
 static BYTE* rsa_to_bcrypt_blob(UINT32 exponent, const BYTE* modulus, UINT16 modulus_size, DWORD* out_blob_size) {
@@ -306,7 +336,7 @@ static BYTE* rsa_to_bcrypt_blob(UINT32 exponent, const BYTE* modulus, UINT16 mod
     while (exp_start < 3 && exp_bytes[exp_start] == 0) exp_start++;
     DWORD exp_len = 4 - exp_start;
 
-    DWORD total_size = sizeof(BCRYPT_RSAKEY_BLOB) + exp_len + modulus_size;
+    DWORD total_size = (DWORD)sizeof(BCRYPT_RSAKEY_BLOB) + exp_len + modulus_size;
     BYTE* blob = (BYTE*)malloc(total_size);
     if (!blob) return NULL;
 
@@ -332,15 +362,12 @@ static BYTE* ecc_to_bcrypt_blob(UINT16 curve_id, const BYTE* x, UINT16 x_size, c
     *out_blob_size = 0;
 
     DWORD magic = 0;
-    if (curve_id == 0x0003 && x_size == 32) {
-        magic = BCRYPT_ECDH_PUBLIC_P256_MAGIC;
-    }
-    else if (curve_id == 0x0004 && x_size == 48) {
-        magic = BCRYPT_ECDH_PUBLIC_P384_MAGIC;
-    }
+    if (curve_id == TPM_ECC_NIST_P256 && x_size == 32) magic = BCRYPT_ECDH_PUBLIC_P256_MAGIC;
+    else if (curve_id == TPM_ECC_NIST_P384 && x_size == 48) magic = BCRYPT_ECDH_PUBLIC_P384_MAGIC;
+    else if (curve_id == TPM_ECC_NIST_P521 && x_size == 66) magic = BCRYPT_ECDH_PUBLIC_P521_MAGIC;
     if (!magic) return NULL;
 
-    DWORD total_size = sizeof(BCRYPT_ECCKEY_BLOB) + x_size + y_size;
+    DWORD total_size = (DWORD)sizeof(BCRYPT_ECCKEY_BLOB) + x_size + y_size;
     BYTE* blob = (BYTE*)malloc(total_size);
     if (!blob) return NULL;
 
@@ -361,7 +388,7 @@ static BYTE* tpm_public_to_bcrypt_blob(const BYTE* tpm2b, DWORD tpm2b_size, DWOR
     if (!tpm2b || tpm2b_size < 6 || !out_blob_size) return NULL;
     *out_blob_size = 0;
 
-    UINT16 type = (tpm2b[2] << 8) | tpm2b[3];
+    UINT16 type = (UINT16)((tpm2b[2] << 8) | tpm2b[3]);
     if (type == TPM_ALG_RSA) {
         UINT32 exponent = 0;
         BYTE* modulus = NULL;
@@ -374,10 +401,8 @@ static BYTE* tpm_public_to_bcrypt_blob(const BYTE* tpm2b, DWORD tpm2b_size, DWOR
     }
     else if (type == TPM_ALG_ECC) {
         UINT16 curve_id = 0;
-        BYTE* x = NULL;
-        UINT16 x_size = 0;
-        BYTE* y = NULL;
-        UINT16 y_size = 0;
+        BYTE* x = NULL, * y = NULL;
+        UINT16 x_size = 0, y_size = 0;
         if (parse_tpm2b_public_ecc(tpm2b, tpm2b_size, &curve_id, &x, &x_size, &y, &y_size)) {
             BYTE* blob = ecc_to_bcrypt_blob(curve_id, x, x_size, y, y_size, out_blob_size);
             free(x);
@@ -388,9 +413,10 @@ static BYTE* tpm_public_to_bcrypt_blob(const BYTE* tpm2b, DWORD tpm2b_size, DWOR
     return NULL;
 }
 
-static BOOL tpm_nv_read_public(TBS_HCONTEXT h_tbs_context, UINT32 nv_index, UINT16* out_data_size) {
+static BOOL tpm_nv_read_public_ex(TBS_HCONTEXT h_tbs_context, UINT32 nv_index, UINT16* out_data_size, UINT32* out_attributes) {
     if (!h_tbs_context || !out_data_size) return FALSE;
     *out_data_size = 0;
+    if (out_attributes) *out_attributes = 0;
 
     BYTE cmd[128];
     buf_builder b;
@@ -413,7 +439,9 @@ static BOOL tpm_nv_read_public(TBS_HCONTEXT h_tbs_context, UINT32 nv_index, UINT
     if (read_32(&p) != 0) return FALSE;
     if (read_16(&p) == 0) return FALSE;
 
-    read_32(&p); read_16(&p); read_32(&p);
+    read_32(&p); read_16(&p);
+    UINT32 attrs = read_32(&p);
+    if (out_attributes) *out_attributes = attrs;
     UINT16 auth_policy_size = read_16(&p);
     if (p.size - p.read_pos < (UINT32)auth_policy_size + 2) return FALSE;
     p.read_pos += auth_policy_size;
@@ -421,7 +449,8 @@ static BOOL tpm_nv_read_public(TBS_HCONTEXT h_tbs_context, UINT32 nv_index, UINT
     return TRUE;
 }
 
-static BOOL tpm_nv_read(TBS_HCONTEXT h_tbs_context, UINT32 auth_handle, UINT32 nv_index, UINT16 size, UINT16 offset, BYTE* out_data, UINT16* out_size) {
+static BOOL tpm_nv_read_ex(TBS_HCONTEXT h_tbs_context, UINT32 auth_handle, UINT32 nv_index, UINT16 size, UINT16 offset, BYTE* out_data, UINT16* out_size, UINT32* out_rc) {
+    if (out_rc) *out_rc = 0xFFFFFFFF;
     if (!h_tbs_context || !out_data || !out_size || size == 0) return FALSE;
     *out_size = 0;
 
@@ -452,26 +481,39 @@ static BOOL tpm_nv_read(TBS_HCONTEXT h_tbs_context, UINT32 auth_handle, UINT32 n
     init_parser(&p, resp, resp_size);
     UINT16 tag = read_16(&p);
     read_32(&p);
-    if (read_32(&p) != 0) return FALSE;
+    UINT32 rc = read_32(&p);
+    if (out_rc) *out_rc = rc;
+    if (rc != 0) return FALSE;
     if (tag == TPM_ST_SESSIONS) read_32(&p);
 
     *out_size = read_2b(&p, out_data, size);
     return (*out_size > 0);
 }
 
-static BYTE* tpm_read_full_nv_index(TBS_HCONTEXT h_tbs_context, UINT32 nv_index, DWORD* out_total_size) {
+static BYTE* tpm_read_full_nv_index(TBS_HCONTEXT h_tbs_context, UINT32 nv_index, DWORD* out_total_size, BOOL* io_owner_bad_auth) {
     if (!h_tbs_context || !out_total_size) return NULL;
     *out_total_size = 0;
 
     UINT16 data_size = 0;
-    if (!tpm_nv_read_public(h_tbs_context, nv_index, &data_size) || data_size == 0 || data_size > 16384) {
+    UINT32 nv_attrs = 0;
+    if (!tpm_nv_read_public_ex(h_tbs_context, nv_index, &data_size, &nv_attrs) || data_size == 0 || data_size > 16384) {
         return NULL;
     }
 
     BYTE* cert_buf = (BYTE*)malloc(data_size);
     if (!cert_buf) return NULL;
 
-    const UINT32 auth_candidates[] = { TPM_RH_OWNER, TPM_RH_ENDORSEMENT, nv_index, TPM_RH_PLATFORM };
+    UINT32 auth_candidates[4] = { 0 };
+    int cand_count = 0;
+
+    if (nv_attrs & 0x00020000U) auth_candidates[cand_count++] = nv_index;
+    if ((nv_attrs & 0x00040000U) && (!io_owner_bad_auth || !*io_owner_bad_auth)) auth_candidates[cand_count++] = TPM_RH_OWNER;
+    if (nv_attrs & 0x00010000U) auth_candidates[cand_count++] = TPM_RH_PLATFORM;
+    if (cand_count == 0) {
+        auth_candidates[cand_count++] = nv_index;
+        if (!io_owner_bad_auth || !*io_owner_bad_auth) auth_candidates[cand_count++] = TPM_RH_OWNER;
+    }
+
     UINT32 active_auth = 0;
     BOOL auth_found = FALSE;
 
@@ -479,11 +521,16 @@ static BYTE* tpm_read_full_nv_index(TBS_HCONTEXT h_tbs_context, UINT32 nv_index,
     BYTE test_chunk[32];
     UINT16 test_read = (data_size < 32) ? data_size : 32;
 
-    for (int a = 0; a < 4; a++) {
-        if (tpm_nv_read(h_tbs_context, auth_candidates[a], nv_index, test_read, 0, test_chunk, &test_len) && test_len > 0) {
+    for (int a = 0; a < cand_count; a++) {
+        UINT32 rc = 0;
+        if (tpm_nv_read_ex(h_tbs_context, auth_candidates[a], nv_index, test_read, 0, test_chunk, &test_len, &rc) && test_len > 0) {
             active_auth = auth_candidates[a];
             auth_found = TRUE;
             break;
+        }
+        if (auth_candidates[a] == TPM_RH_OWNER && io_owner_bad_auth &&
+            ((rc & 0xFF) == 0x22 || (rc & 0xFF) == 0x2E)) {
+            *io_owner_bad_auth = TRUE;
         }
     }
 
@@ -501,7 +548,8 @@ static BYTE* tpm_read_full_nv_index(TBS_HCONTEXT h_tbs_context, UINT32 nv_index,
 
         BYTE chunk[256];
         UINT16 read_len = 0;
-        if (!tpm_nv_read(h_tbs_context, active_auth, nv_index, to_read, bytes_read, chunk, &read_len) ||
+        UINT32 rc = 0;
+        if (!tpm_nv_read_ex(h_tbs_context, active_auth, nv_index, to_read, bytes_read, chunk, &read_len, &rc) ||
             read_len == 0 || read_len > to_read) {
             free(cert_buf);
             return NULL;
@@ -549,7 +597,49 @@ void add_all_certs_from_buffer(HCERTSTORE h_store, const BYTE* data, DWORD size)
         }
     }
 
-    // concatenated DER X.509 certificates
+    if (size <= 2 * 1024 * 1024) {
+        const char* pem_begin = "-----BEGIN CERTIFICATE-----";
+        const char* pem_end = "-----END CERTIFICATE-----";
+        DWORD pos = 0;
+        while (pos + 27 < size) {
+            const BYTE* found_start = NULL;
+            for (DWORD k = pos; k + 27 <= size; k++) {
+                if (data[k] == '-' && memcmp(data + k, pem_begin, 27) == 0) {
+                    found_start = data + k;
+                    break;
+                }
+            }
+            if (!found_start) break;
+
+            DWORD start_idx = (DWORD)(found_start - data);
+            const BYTE* found_end = NULL;
+            for (DWORD k = start_idx + 27; k + 25 <= size; k++) {
+                if (data[k] == '-' && memcmp(data + k, pem_end, 25) == 0) {
+                    found_end = data + k + 25;
+                    break;
+                }
+            }
+            if (!found_end) break;
+
+            DWORD block_len = (DWORD)(found_end - found_start);
+            DWORD der_len = 0;
+            if (CryptStringToBinaryA((LPCSTR)found_start, block_len, CRYPT_STRING_BASE64HEADER, NULL, &der_len, NULL, NULL) && der_len > 0) {
+                BYTE* der = (BYTE*)malloc(der_len);
+                if (der) {
+                    if (CryptStringToBinaryA((LPCSTR)found_start, block_len, CRYPT_STRING_BASE64HEADER, der, &der_len, NULL, NULL)) {
+                        PCCERT_CONTEXT ctx = CertCreateCertificateContext(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, der, der_len);
+                        if (ctx) {
+                            CertAddCertificateContextToStore(h_store, ctx, CERT_STORE_ADD_USE_EXISTING, NULL);
+                            CertFreeCertificateContext(ctx);
+                        }
+                    }
+                    free(der);
+                }
+            }
+            pos = (DWORD)(found_end - data);
+        }
+    }
+
     DWORD offset = 0;
     while (offset + 4 < size) {
         if (data[offset] != 0x30) {
@@ -582,7 +672,7 @@ static BOOL tpm_enumerate_nv_handles(TBS_HCONTEXT h_tbs_context, UINT32 start_ha
     write_16(&b, TPM_ST_NO_SESSIONS);
     write_32(&b, 0);
     write_32(&b, TPM_CC_GetCapability);
-    write_32(&b, 0x00000001); // TPM_CAP_HANDLES
+    write_32(&b, TPM_CAP_HANDLES);
     write_32(&b, start_handle);
     write_32(&b, 64);
     patch_32(cmd, 2, b.write_pos);
@@ -598,7 +688,7 @@ static BOOL tpm_enumerate_nv_handles(TBS_HCONTEXT h_tbs_context, UINT32 start_ha
     if (read_32(&p) != 0) return FALSE;
 
     read_8(&p);
-    if (read_32(&p) != 0x00000001) return FALSE;
+    if (read_32(&p) != TPM_CAP_HANDLES) return FALSE;
 
     UINT32 count = read_32(&p);
     if (count > 64) count = 64;
@@ -609,6 +699,11 @@ static BOOL tpm_enumerate_nv_handles(TBS_HCONTEXT h_tbs_context, UINT32 start_ha
         out_handles[i] = read_32(&p);
     }
     return TRUE;
+}
+
+static BOOL is_non_cert_ek_nv_index(UINT32 nv_idx) {
+    return (nv_idx == 0x01c00003 || nv_idx == 0x01c00004 ||
+        nv_idx == 0x01c0000b || nv_idx == 0x01c0000c);
 }
 
 BOOL get_ek_cert_store_from_nvram(HCERTSTORE* out_store) {
@@ -629,22 +724,18 @@ BOOL get_ek_cert_store_from_nvram(HCERTSTORE* out_store) {
         return FALSE;
     }
 
-    // EK
     const UINT32 standard_indices[] = {
-        0x01c00002, // RSA 2048 EK Cert
-        0x01c0000a, // ECC P-256 EK Cert
-        0x01c00016, // ECC P-384 EK Cert
-        0x01c00100, // Pluton / PTT EK Chain Index 0 (on-die intermediate CAs)
-        0x01c00101, // EK Chain Index 1
-        0x01c00102, // EK Chain Index 2
-        0x01c00103, // EK Chain Index 3
-        0x01c00104, // EK Chain Index 4
-        0x01c00105  // EK Chain Index 5
+        0x01c00002, 0x01c0000a, 0x01c00012, 0x01c00014,
+        0x01c00016, 0x01c00018, 0x01c0001a, 0x01c0001c,
+        0x01c0001e, 0x01c00100, 0x01c00101, 0x01c00102,
+        0x01c00103, 0x01c00104, 0x01c00105
     };
+
+    BOOL owner_bad_auth = FALSE;
 
     for (size_t i = 0; i < sizeof(standard_indices) / sizeof(standard_indices[0]); i++) {
         DWORD cert_size = 0;
-        BYTE* cert_bytes = tpm_read_full_nv_index(h_tbs_context, standard_indices[i], &cert_size);
+        BYTE* cert_bytes = tpm_read_full_nv_index(h_tbs_context, standard_indices[i], &cert_size, &owner_bad_auth);
         if (cert_bytes && cert_size > 0) {
             add_all_certs_from_buffer(h_store, cert_bytes, cert_size);
             free(cert_bytes);
@@ -655,14 +746,15 @@ BOOL get_ek_cert_store_from_nvram(HCERTSTORE* out_store) {
     UINT32 dyn_count = 0;
     if (tpm_enumerate_nv_handles(h_tbs_context, 0x01C00000, dynamic_handles, &dyn_count)) {
         for (UINT32 i = 0; i < dyn_count; i++) {
-            if (dynamic_handles[i] >= 0x01C00000 && dynamic_handles[i] <= 0x01C001FF) {
+            if (dynamic_handles[i] >= 0x01C00000 && dynamic_handles[i] <= 0x01C001FF &&
+                !is_non_cert_ek_nv_index(dynamic_handles[i])) {
                 BOOL already = FALSE;
                 for (size_t k = 0; k < sizeof(standard_indices) / sizeof(standard_indices[0]); k++) {
                     if (standard_indices[k] == dynamic_handles[i]) { already = TRUE; break; }
                 }
                 if (!already) {
                     DWORD cert_size = 0;
-                    BYTE* cert_bytes = tpm_read_full_nv_index(h_tbs_context, dynamic_handles[i], &cert_size);
+                    BYTE* cert_bytes = tpm_read_full_nv_index(h_tbs_context, dynamic_handles[i], &cert_size, &owner_bad_auth);
                     if (cert_bytes && cert_size > 0) {
                         add_all_certs_from_buffer(h_store, cert_bytes, cert_size);
                         free(cert_bytes);
@@ -685,7 +777,7 @@ BOOL get_ek_cert_store_from_nvram(HCERTSTORE* out_store) {
     return TRUE;
 }
 
-static BOOL tpm_start_auth_session(TBS_HCONTEXT h_tbs_context, UINT32* out_session_handle) {
+static BOOL tpm_start_auth_session(TBS_HCONTEXT h_tbs_context, UINT16 hash_alg, UINT32* out_session_handle) {
     if (!h_tbs_context || !out_session_handle) return FALSE;
     *out_session_handle = 0;
 
@@ -704,7 +796,7 @@ static BOOL tpm_start_auth_session(TBS_HCONTEXT h_tbs_context, UINT32* out_sessi
     write_16(&b, 0);
     write_8(&b, TPM_SE_POLICY);
     write_16(&b, TPM_ALG_NULL);
-    write_16(&b, TPM_ALG_SHA256);
+    write_16(&b, hash_alg);
 
     patch_32(cmd, 2, b.write_pos);
 
@@ -771,6 +863,75 @@ static void tpm_flush_context(TBS_HCONTEXT h_tbs_context, UINT32 handle) {
     send_tpm_command(h_tbs_context, cmd, b.write_pos, resp, &resp_size);
 }
 
+static BOOL tpm_create_primary_from_inpublic(TBS_HCONTEXT h_tbs_context, const BYTE* in_public, UINT16 in_public_size, UINT32* out_handle) {
+    if (!h_tbs_context || !in_public || in_public_size == 0 || !out_handle) return FALSE;
+    *out_handle = 0;
+
+    BYTE cmd[2048];
+    buf_builder b;
+    init_builder(&b, cmd, sizeof(cmd));
+    write_16(&b, TPM_ST_SESSIONS);
+    write_32(&b, 0);
+    write_32(&b, TPM_CC_CreatePrimary);
+    write_32(&b, TPM_RH_ENDORSEMENT);
+
+    write_32(&b, 9);
+    write_32(&b, TPM_RS_PW);
+    write_16(&b, 0); write_8(&b, 0); write_16(&b, 0);
+
+    write_16(&b, 4); write_16(&b, 0); write_16(&b, 0);
+    write_2b(&b, in_public, in_public_size);
+    write_16(&b, 0); write_32(&b, 0);
+    patch_32(cmd, 2, b.write_pos);
+
+    BYTE resp[4096];
+    UINT32 resp_size = sizeof(resp);
+    if (send_tpm_command(h_tbs_context, cmd, b.write_pos, resp, &resp_size) && resp_size >= 14) {
+        buf_parser p;
+        init_parser(&p, resp, resp_size);
+        read_16(&p); read_32(&p);
+        if (read_32(&p) == 0) {
+            *out_handle = read_32(&p);
+            if (*out_handle != 0) return TRUE;
+        }
+    }
+
+    UINT32 policy_session = 0;
+    if (!tpm_start_auth_session(h_tbs_context, TPM_ALG_SHA256, &policy_session)) return FALSE;
+    if (!tpm_policy_secret(h_tbs_context, policy_session)) {
+        tpm_flush_context(h_tbs_context, policy_session);
+        return FALSE;
+    }
+
+    init_builder(&b, cmd, sizeof(cmd));
+    write_16(&b, TPM_ST_SESSIONS);
+    write_32(&b, 0);
+    write_32(&b, TPM_CC_CreatePrimary);
+    write_32(&b, TPM_RH_ENDORSEMENT);
+
+    write_32(&b, 9);
+    write_32(&b, policy_session);
+    write_16(&b, 0); write_8(&b, 0); write_16(&b, 0);
+
+    write_16(&b, 4); write_16(&b, 0); write_16(&b, 0);
+    write_2b(&b, in_public, in_public_size);
+    write_16(&b, 0); write_32(&b, 0);
+    patch_32(cmd, 2, b.write_pos);
+
+    resp_size = sizeof(resp);
+    BOOL ok = send_tpm_command(h_tbs_context, cmd, b.write_pos, resp, &resp_size);
+    tpm_flush_context(h_tbs_context, policy_session);
+    if (!ok || resp_size < 14) return FALSE;
+
+    buf_parser p;
+    init_parser(&p, resp, resp_size);
+    read_16(&p); read_32(&p);
+    if (read_32(&p) != 0) return FALSE;
+
+    *out_handle = read_32(&p);
+    return (*out_handle != 0);
+}
+
 static BOOL tpm_create_primary_ak(TBS_HCONTEXT h_tbs_context, UINT32* out_ak_handle) {
     if (!h_tbs_context || !out_ak_handle) return FALSE;
     *out_ak_handle = 0;
@@ -788,100 +949,44 @@ static BOOL tpm_create_primary_ak(TBS_HCONTEXT h_tbs_context, UINT32* out_ak_han
     write_16(&pb, 2048);
     write_32(&pb, 0);
     write_16(&pb, 0);
-    UINT16 in_public_size = (UINT16)pb.write_pos;
 
-    BYTE cmd[1024];
-    buf_builder b;
-    init_builder(&b, cmd, sizeof(cmd));
-    write_16(&b, TPM_ST_SESSIONS);
-    write_32(&b, 0);
-    write_32(&b, TPM_CC_CreatePrimary);
-    write_32(&b, TPM_RH_ENDORSEMENT);
-
-    write_32(&b, 9);
-    write_32(&b, TPM_RS_PW);
-    write_16(&b, 0); write_8(&b, 0); write_16(&b, 0);
-
-    write_16(&b, 4); write_16(&b, 0); write_16(&b, 0);
-    write_16(&b, in_public_size);
-    write_buf(&b, in_public, in_public_size);
-    write_16(&b, 0); write_32(&b, 0);
-
-    patch_32(cmd, 2, b.write_pos);
-
-    BYTE resp[4096];
-    UINT32 resp_size = sizeof(resp);
-    if (send_tpm_command(h_tbs_context, cmd, b.write_pos, resp, &resp_size)) {
-        if (resp_size >= 14) {
-            buf_parser p;
-            init_parser(&p, resp, resp_size);
-            read_16(&p); read_32(&p);
-            if (read_32(&p) == 0) {
-                *out_ak_handle = read_32(&p);
-                if (*out_ak_handle != 0) return TRUE;
-            }
-        }
-    }
-
-    UINT32 policy_session = 0;
-    if (!tpm_start_auth_session(h_tbs_context, &policy_session)) return FALSE;
-    if (!tpm_policy_secret(h_tbs_context, policy_session)) {
-        tpm_flush_context(h_tbs_context, policy_session);
-        return FALSE;
-    }
-
-    init_builder(&b, cmd, sizeof(cmd));
-    write_16(&b, TPM_ST_SESSIONS);
-    write_32(&b, 0);
-    write_32(&b, TPM_CC_CreatePrimary);
-    write_32(&b, TPM_RH_ENDORSEMENT);
-
-    write_32(&b, 9);
-    write_32(&b, policy_session);
-    write_16(&b, 0); write_8(&b, 0); write_16(&b, 0);
-
-    write_16(&b, 4); write_16(&b, 0); write_16(&b, 0);
-    write_16(&b, in_public_size);
-    write_buf(&b, in_public, in_public_size);
-    write_16(&b, 0); write_32(&b, 0);
-
-    patch_32(cmd, 2, b.write_pos);
-
-    resp_size = sizeof(resp);
-    BOOL ok = send_tpm_command(h_tbs_context, cmd, b.write_pos, resp, &resp_size);
-    tpm_flush_context(h_tbs_context, policy_session);
-    if (!ok || resp_size < 14) return FALSE;
-
-    buf_parser p;
-    init_parser(&p, resp, resp_size);
-    read_16(&p); read_32(&p);
-    if (read_32(&p) != 0) return FALSE;
-
-    *out_ak_handle = read_32(&p);
-    return (*out_ak_handle != 0);
+    return tpm_create_primary_from_inpublic(h_tbs_context, in_public, (UINT16)pb.write_pos, out_ak_handle);
 }
 
-static BOOL tpm_create_primary_ek_attempt(TBS_HCONTEXT h_tbs_context, UINT16 unique_size, UINT32* out_ek_handle) {
-    if (!h_tbs_context || !out_ek_handle) return FALSE;
-    *out_ek_handle = 0;
-
-    const BYTE ek_policy[32] = {
-        0x83, 0x71, 0xAC, 0x02, 0xBB, 0x52, 0x4E, 0x3E,
-        0x8A, 0xAC, 0x14, 0x8E, 0xB3, 0xCD, 0x5F, 0x80,
-        0x0E, 0x6E, 0xEC, 0xE1, 0x89, 0x2F, 0x79, 0x66,
-        0x80, 0xC8, 0xDA, 0x42, 0xDA, 0xC1, 0xBE, 0x3D
+static void get_tcg_ek_policy_sha256(BYTE out[32]) {
+    static const BYTE policy_a_256[32] = {
+        0x83, 0x71, 0x97, 0x67, 0x44, 0x84, 0xB3, 0xF8,
+        0x1A, 0x90, 0xCC, 0x8D, 0x46, 0xA5, 0xD7, 0x24,
+        0xFD, 0x52, 0xD7, 0x6E, 0x06, 0x52, 0x0B, 0x64,
+        0xF2, 0xA1, 0xDA, 0x1B, 0x33, 0x14, 0x69, 0xAA
     };
+    memcpy(out, policy_a_256, 32);
+}
+
+static void compute_tcg_ek_policy_sha384(BYTE out[48]) {
+    BYTE step1_in[48 + 4 + 4];
+    memset(step1_in, 0, 48);
+    patch_32(step1_in, 48, TPM_CC_PolicySecret);
+    patch_32(step1_in, 52, TPM_RH_ENDORSEMENT);
+    BYTE step1_digest[48] = { 0 };
+    calculate_sha384(step1_in, sizeof(step1_in), step1_digest);
+    calculate_sha384(step1_digest, 48, out);
+}
+
+static BOOL tpm_create_primary_ek_rsa_template(TBS_HCONTEXT h_tbs_context, UINT32 obj_attrs, UINT16 unique_size, UINT32* out_ek_handle) {
+    BYTE ek_policy[32];
+    get_tcg_ek_policy_sha256(ek_policy);
 
     BYTE in_public[512];
     buf_builder pb;
     init_builder(&pb, in_public, sizeof(in_public));
     write_16(&pb, TPM_ALG_RSA);
     write_16(&pb, TPM_ALG_SHA256);
-    write_32(&pb, 0x000300B2);
+    write_32(&pb, obj_attrs);
     write_2b(&pb, ek_policy, sizeof(ek_policy));
-    write_16(&pb, 0x0006);
+    write_16(&pb, TPM_ALG_AES);
     write_16(&pb, 128);
-    write_16(&pb, 0x0043);
+    write_16(&pb, TPM_ALG_CFB);
     write_16(&pb, TPM_ALG_NULL);
     write_16(&pb, 2048);
     write_32(&pb, 0);
@@ -893,92 +998,124 @@ static BOOL tpm_create_primary_ek_attempt(TBS_HCONTEXT h_tbs_context, UINT16 uni
     else {
         write_16(&pb, 0);
     }
-    UINT16 in_public_size = (UINT16)pb.write_pos;
+    return tpm_create_primary_from_inpublic(h_tbs_context, in_public, (UINT16)pb.write_pos, out_ek_handle);
+}
 
-    BYTE cmd[1024];
-    buf_builder b;
-    init_builder(&b, cmd, sizeof(cmd));
-    write_16(&b, TPM_ST_SESSIONS);
-    write_32(&b, 0);
-    write_32(&b, TPM_CC_CreatePrimary);
-    write_32(&b, TPM_RH_ENDORSEMENT);
+static BOOL tpm_create_primary_ek_ecc_p256_template(TBS_HCONTEXT h_tbs_context, UINT32 obj_attrs, UINT16 coord_zeros, UINT32* out_ek_handle) {
+    BYTE ek_policy[32];
+    get_tcg_ek_policy_sha256(ek_policy);
 
-    write_32(&b, 9);
-    write_32(&b, TPM_RS_PW);
-    write_16(&b, 0); write_8(&b, 0); write_16(&b, 0);
+    BYTE in_public[256];
+    buf_builder pb;
+    init_builder(&pb, in_public, sizeof(in_public));
+    write_16(&pb, TPM_ALG_ECC);
+    write_16(&pb, TPM_ALG_SHA256);
+    write_32(&pb, obj_attrs);
+    write_2b(&pb, ek_policy, sizeof(ek_policy));
+    write_16(&pb, TPM_ALG_AES);
+    write_16(&pb, 128);
+    write_16(&pb, TPM_ALG_CFB);
+    write_16(&pb, TPM_ALG_NULL);
+    write_16(&pb, TPM_ECC_NIST_P256);
+    write_16(&pb, TPM_ALG_NULL);
 
-    write_16(&b, 4); write_16(&b, 0); write_16(&b, 0);
-    write_16(&b, in_public_size);
-    write_buf(&b, in_public, in_public_size);
-    write_16(&b, 0); write_32(&b, 0);
-
-    patch_32(cmd, 2, b.write_pos);
-
-    BYTE resp[4096];
-    UINT32 resp_size = sizeof(resp);
-    if (send_tpm_command(h_tbs_context, cmd, b.write_pos, resp, &resp_size)) {
-        if (resp_size >= 14) {
-            buf_parser p;
-            init_parser(&p, resp, resp_size);
-            read_16(&p); read_32(&p);
-            if (read_32(&p) == 0) {
-                *out_ek_handle = read_32(&p);
-                if (*out_ek_handle != 0) return TRUE;
-            }
-        }
+    if (coord_zeros > 0) {
+        BYTE zero_coord[64] = { 0 };
+        write_2b(&pb, zero_coord, coord_zeros);
+        write_2b(&pb, zero_coord, coord_zeros);
     }
+    else {
+        write_16(&pb, 0);
+        write_16(&pb, 0);
+    }
+    return tpm_create_primary_from_inpublic(h_tbs_context, in_public, (UINT16)pb.write_pos, out_ek_handle);
+}
 
-    UINT32 policy_session = 0;
-    if (!tpm_start_auth_session(h_tbs_context, &policy_session)) return FALSE;
-    if (!tpm_policy_secret(h_tbs_context, policy_session)) {
-        tpm_flush_context(h_tbs_context, policy_session);
+static BOOL tpm_create_primary_ek_ecc_p384_template(TBS_HCONTEXT h_tbs_context, UINT32 obj_attrs, UINT16 coord_zeros, UINT32* out_ek_handle) {
+    BYTE ek_policy[48];
+    compute_tcg_ek_policy_sha384(ek_policy);
+
+    BYTE in_public[256];
+    buf_builder pb;
+    init_builder(&pb, in_public, sizeof(in_public));
+    write_16(&pb, TPM_ALG_ECC);
+    write_16(&pb, TPM_ALG_SHA384);
+    write_32(&pb, obj_attrs);
+    write_2b(&pb, ek_policy, sizeof(ek_policy));
+    write_16(&pb, TPM_ALG_AES);
+    write_16(&pb, 256);
+    write_16(&pb, TPM_ALG_CFB);
+    write_16(&pb, TPM_ALG_NULL);
+    write_16(&pb, TPM_ECC_NIST_P384);
+    write_16(&pb, TPM_ALG_NULL);
+
+    if (coord_zeros > 0) {
+        BYTE zero_coord[64] = { 0 };
+        write_2b(&pb, zero_coord, coord_zeros);
+        write_2b(&pb, zero_coord, coord_zeros);
+    }
+    else {
+        write_16(&pb, 0);
+        write_16(&pb, 0);
+    }
+    return tpm_create_primary_from_inpublic(h_tbs_context, in_public, (UINT16)pb.write_pos, out_ek_handle);
+}
+
+static BOOL tpm_create_primary_ek_from_nv_template(TBS_HCONTEXT h_tbs_context, UINT32 tpl_nv_idx, UINT32 nonce_nv_idx, UINT32* out_ek_handle) {
+    BOOL owner_bad_auth = FALSE;
+    DWORD tpl_size = 0;
+    BYTE* tpl_buf = tpm_read_full_nv_index(h_tbs_context, tpl_nv_idx, &tpl_size, &owner_bad_auth);
+    if (!tpl_buf || tpl_size < 16 || tpl_size > 1500) {
+        if (tpl_buf) free(tpl_buf);
         return FALSE;
     }
 
-    init_builder(&b, cmd, sizeof(cmd));
-    write_16(&b, TPM_ST_SESSIONS);
-    write_32(&b, 0);
-    write_32(&b, TPM_CC_CreatePrimary);
-    write_32(&b, TPM_RH_ENDORSEMENT);
+    DWORD nonce_size = 0;
+    BYTE* nonce_buf = tpm_read_full_nv_index(h_tbs_context, nonce_nv_idx, &nonce_size, &owner_bad_auth);
+    if (!nonce_buf || nonce_size == 0 || nonce_size > 512) {
+        if (nonce_buf) free(nonce_buf);
+        free(tpl_buf);
+        return FALSE;
+    }
 
-    write_32(&b, 9);
-    write_32(&b, policy_session);
-    write_16(&b, 0); write_8(&b, 0); write_16(&b, 0);
+    UINT16 type = (UINT16)((tpl_buf[0] << 8) | tpl_buf[1]);
+    BYTE combined[1536];
+    UINT16 combined_size = 0;
 
-    write_16(&b, 4); write_16(&b, 0); write_16(&b, 0);
-    write_16(&b, in_public_size);
-    write_buf(&b, in_public, in_public_size);
-    write_16(&b, 0); write_32(&b, 0);
+    if (type == TPM_ALG_RSA && tpl_size >= 2) {
+        DWORD base_len = tpl_size;
+        if (tpl_buf[tpl_size - 2] == 0 && tpl_buf[tpl_size - 1] == 0) {
+            base_len -= 2;
+        }
+        if (base_len + 2 + nonce_size <= sizeof(combined)) {
+            memcpy(combined, tpl_buf, base_len);
+            combined[base_len] = (BYTE)((nonce_size >> 8) & 0xFF);
+            combined[base_len + 1] = (BYTE)(nonce_size & 0xFF);
+            memcpy(combined + base_len + 2, nonce_buf, nonce_size);
+            combined_size = (UINT16)(base_len + 2 + nonce_size);
+        }
+    }
 
-    patch_32(cmd, 2, b.write_pos);
+    free(nonce_buf);
+    free(tpl_buf);
 
-    resp_size = sizeof(resp);
-    BOOL ok = send_tpm_command(h_tbs_context, cmd, b.write_pos, resp, &resp_size);
-    tpm_flush_context(h_tbs_context, policy_session);
-    if (!ok || resp_size < 14) return FALSE;
-
-    buf_parser p;
-    init_parser(&p, resp, resp_size);
-    read_16(&p); read_32(&p);
-    if (read_32(&p) != 0) return FALSE;
-
-    *out_ek_handle = read_32(&p);
-    return (*out_ek_handle != 0);
+    if (combined_size == 0) return FALSE;
+    return tpm_create_primary_from_inpublic(h_tbs_context, combined, combined_size, out_ek_handle);
 }
 
 static BOOL tpm_create_primary_ek(TBS_HCONTEXT h_tbs_context, UINT32* out_ek_handle) {
-    if (tpm_create_primary_ek_attempt(h_tbs_context, 256, out_ek_handle)) {
-        return TRUE;
-    }
-    return tpm_create_primary_ek_attempt(h_tbs_context, 0, out_ek_handle);
+    if (tpm_create_primary_ek_rsa_template(h_tbs_context, 0x000300B2, 256, out_ek_handle)) return TRUE;
+    if (tpm_create_primary_ek_rsa_template(h_tbs_context, 0x000300F2, 256, out_ek_handle)) return TRUE;
+    if (tpm_create_primary_ek_rsa_template(h_tbs_context, 0x000300B2, 0, out_ek_handle)) return TRUE;
+    return tpm_create_primary_ek_from_nv_template(h_tbs_context, 0x01c00004, 0x01c00003, out_ek_handle);
 }
 
-static BOOL hmac_sha256(const BYTE* key, DWORD key_len, const BYTE* data, DWORD data_len, BYTE out_mac[32]) {
-    if (!key || key_len == 0 || !data || data_len == 0 || !out_mac) return FALSE;
+static BOOL hmac_hash(LPCWSTR alg_id, DWORD digest_len, const BYTE* key, DWORD key_len, const BYTE* data, DWORD data_len, BYTE* out_mac) {
+    if (!alg_id || !key || key_len == 0 || !data || data_len == 0 || !out_mac) return FALSE;
     BCRYPT_ALG_HANDLE h_alg = NULL;
     BCRYPT_HASH_HANDLE h_hash = NULL;
     DWORD cb_obj = 0, cb_data = sizeof(DWORD);
-    NTSTATUS status = BCryptOpenAlgorithmProvider(&h_alg, BCRYPT_SHA256_ALGORITHM, NULL, BCRYPT_ALG_HANDLE_HMAC_FLAG);
+    NTSTATUS status = BCryptOpenAlgorithmProvider(&h_alg, alg_id, NULL, BCRYPT_ALG_HANDLE_HMAC_FLAG);
     if (status != STATUS_SUCCESS) return FALSE;
     status = BCryptGetProperty(h_alg, BCRYPT_OBJECT_LENGTH, (PBYTE)&cb_obj, cb_data, &cb_data, 0);
     if (status != STATUS_SUCCESS || cb_obj == 0) {
@@ -994,7 +1131,7 @@ static BOOL hmac_sha256(const BYTE* key, DWORD key_len, const BYTE* data, DWORD 
     if (status == STATUS_SUCCESS) {
         status = BCryptHashData(h_hash, (PUCHAR)data, data_len, 0);
         if (status == STATUS_SUCCESS) {
-            status = BCryptFinishHash(h_hash, out_mac, 32, 0);
+            status = BCryptFinishHash(h_hash, out_mac, digest_len, 0);
         }
         BCryptDestroyHash(h_hash);
     }
@@ -1003,8 +1140,113 @@ static BOOL hmac_sha256(const BYTE* key, DWORD key_len, const BYTE* data, DWORD 
     return (status == STATUS_SUCCESS);
 }
 
-static BOOL aes_128_ecb_encrypt_block(const BYTE key[16], const BYTE in[16], BYTE out[16]) {
-    if (!key || !in || !out) return FALSE;
+static BOOL tcg_kdfa(
+    UINT16 hash_alg,
+    const BYTE* key,
+    DWORD key_len,
+    const char* label_sz,
+    const BYTE* context_u,
+    DWORD context_u_len,
+    const BYTE* context_v,
+    DWORD context_v_len,
+    UINT32 bits,
+    BYTE* out_key)
+{
+    LPCWSTR bcrypt_alg = (hash_alg == TPM_ALG_SHA384) ? BCRYPT_SHA384_ALGORITHM : BCRYPT_SHA256_ALGORITHM;
+    DWORD hash_len = (hash_alg == TPM_ALG_SHA384) ? 48 : 32;
+    DWORD out_bytes = (bits + 7) / 8;
+    DWORD label_len = (DWORD)strlen(label_sz) + 1;
+
+    DWORD buf_len = 4 + label_len + context_u_len + context_v_len + 4;
+    BYTE* buf = (BYTE*)malloc(buf_len);
+    if (!buf) return FALSE;
+
+    DWORD off = 4;
+    memcpy(buf + off, label_sz, label_len);
+    off += label_len;
+    if (context_u && context_u_len > 0) {
+        memcpy(buf + off, context_u, context_u_len);
+        off += context_u_len;
+    }
+    if (context_v && context_v_len > 0) {
+        memcpy(buf + off, context_v, context_v_len);
+        off += context_v_len;
+    }
+    patch_32(buf, off, bits);
+
+    UINT32 counter = 1;
+    DWORD generated = 0;
+    BYTE block[64];
+    while (generated < out_bytes) {
+        patch_32(buf, 0, counter++);
+        if (!hmac_hash(bcrypt_alg, hash_len, key, key_len, buf, buf_len, block)) {
+            SecureZeroMemory(buf, buf_len);
+            free(buf);
+            return FALSE;
+        }
+        DWORD copy_len = out_bytes - generated;
+        if (copy_len > hash_len) copy_len = hash_len;
+        memcpy(out_key + generated, block, copy_len);
+        generated += copy_len;
+    }
+    SecureZeroMemory(block, sizeof(block));
+    SecureZeroMemory(buf, buf_len);
+    free(buf);
+    return TRUE;
+}
+
+static BOOL tcg_kdfe(
+    UINT16 hash_alg,
+    const BYTE* z,
+    DWORD z_len,
+    const char* use_sz,
+    const BYTE* party_u,
+    DWORD party_u_len,
+    const BYTE* party_v,
+    DWORD party_v_len,
+    UINT32 bits,
+    BYTE* out_key)
+{
+    DWORD hash_len = (hash_alg == TPM_ALG_SHA384) ? 48 : 32;
+    DWORD out_bytes = (bits + 7) / 8;
+    DWORD use_len = (DWORD)strlen(use_sz) + 1;
+
+    DWORD buf_len = 4 + z_len + use_len + party_u_len + party_v_len;
+    BYTE* buf = (BYTE*)malloc(buf_len);
+    if (!buf) return FALSE;
+
+    DWORD off = 4;
+    memcpy(buf + off, z, z_len); off += z_len;
+    memcpy(buf + off, use_sz, use_len); off += use_len;
+    if (party_u && party_u_len > 0) { memcpy(buf + off, party_u, party_u_len); off += party_u_len; }
+    if (party_v && party_v_len > 0) { memcpy(buf + off, party_v, party_v_len); off += party_v_len; }
+
+    UINT32 counter = 1;
+    DWORD generated = 0;
+    BYTE block[64];
+    while (generated < out_bytes) {
+        patch_32(buf, 0, counter++);
+        BOOL ok = (hash_alg == TPM_ALG_SHA384)
+            ? calculate_sha384(buf, buf_len, block)
+            : calculate_sha256(buf, buf_len, block);
+        if (!ok) {
+            SecureZeroMemory(buf, buf_len);
+            free(buf);
+            return FALSE;
+        }
+        DWORD copy_len = out_bytes - generated;
+        if (copy_len > hash_len) copy_len = hash_len;
+        memcpy(out_key + generated, block, copy_len);
+        generated += copy_len;
+    }
+    SecureZeroMemory(block, sizeof(block));
+    SecureZeroMemory(buf, buf_len);
+    free(buf);
+    return TRUE;
+}
+
+static BOOL aes_ecb_encrypt_block(const BYTE* key, DWORD key_len, const BYTE in[16], BYTE out[16]) {
+    if (!key || (key_len != 16 && key_len != 32) || !in || !out) return FALSE;
     BCRYPT_ALG_HANDLE h_alg = NULL;
     BCRYPT_KEY_HANDLE h_key = NULL;
     DWORD cb_obj = 0, cb_data = sizeof(DWORD);
@@ -1025,7 +1267,7 @@ static BOOL aes_128_ecb_encrypt_block(const BYTE key[16], const BYTE in[16], BYT
         BCryptCloseAlgorithmProvider(h_alg, 0);
         return FALSE;
     }
-    status = BCryptGenerateSymmetricKey(h_alg, &h_key, obj, cb_obj, (PUCHAR)key, 16, 0);
+    status = BCryptGenerateSymmetricKey(h_alg, &h_key, obj, cb_obj, (PUCHAR)key, key_len, 0);
     if (status == STATUS_SUCCESS) {
         DWORD res = 0;
         status = BCryptEncrypt(h_key, (PUCHAR)in, 16, NULL, NULL, 0, out, 16, &res, 0);
@@ -1038,6 +1280,8 @@ static BOOL aes_128_ecb_encrypt_block(const BYTE key[16], const BYTE in[16], BYT
 
 static BOOL local_software_make_credential(
     PCCERT_CONTEXT ek_cert,
+    UINT16 ek_name_alg,
+    UINT16 ek_sym_bits,
     const BYTE* challenge,
     UINT16 challenge_size,
     const BYTE* ak_name,
@@ -1047,7 +1291,7 @@ static BOOL local_software_make_credential(
     BYTE* out_secret,
     UINT16* out_secret_size)
 {
-    if (!ek_cert || !ek_cert->pCertInfo || !challenge || challenge_size == 0 || challenge_size > 32 ||
+    if (!ek_cert || !ek_cert->pCertInfo || !challenge || challenge_size == 0 || challenge_size > 48 ||
         !ak_name || ak_name_size == 0 || ak_name_size > 64 ||
         !out_blob || !out_blob_size || !out_secret || !out_secret_size) {
         return FALSE;
@@ -1055,61 +1299,158 @@ static BOOL local_software_make_credential(
     *out_blob_size = 0;
     *out_secret_size = 0;
 
-    BCRYPT_KEY_HANDLE h_ek_key = NULL;
-    if (!CryptImportPublicKeyInfoEx2(X509_ASN_ENCODING, &ek_cert->pCertInfo->SubjectPublicKeyInfo, 0, NULL, &h_ek_key)) {
+    if (ek_name_alg == 0) ek_name_alg = TPM_ALG_SHA256;
+    if (ek_sym_bits != 128 && ek_sym_bits != 256) ek_sym_bits = 128;
+
+    DWORD digest_len = (ek_name_alg == TPM_ALG_SHA384) ? 48 : 32;
+    LPCWSTR oaep_alg = (ek_name_alg == TPM_ALG_SHA384) ? BCRYPT_SHA384_ALGORITHM : BCRYPT_SHA256_ALGORITHM;
+    DWORD sym_key_bytes = ek_sym_bits / 8;
+
+    BYTE* ek_blob = NULL;
+    DWORD ek_blob_size = 0;
+    if (!export_cert_public_key_blob(ek_cert, &ek_blob, &ek_blob_size) || !ek_blob || ek_blob_size < sizeof(DWORD)) {
+        if (ek_blob) free(ek_blob);
         return FALSE;
     }
 
-    BYTE seed[32];
-    if (BCryptGenRandom(NULL, seed, sizeof(seed), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != STATUS_SUCCESS) {
+    BYTE seed[48] = { 0 };
+    DWORD magic = *(const DWORD*)ek_blob;
+
+    if (magic == BCRYPT_RSAPUBLIC_MAGIC) {
+        if (BCryptGenRandom(NULL, seed, digest_len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != STATUS_SUCCESS) {
+            free(ek_blob);
+            return FALSE;
+        }
+
+        BCRYPT_ALG_HANDLE h_rsa_alg = NULL;
+        BCRYPT_KEY_HANDLE h_ek_key = NULL;
+        if (BCryptOpenAlgorithmProvider(&h_rsa_alg, BCRYPT_RSA_ALGORITHM, NULL, 0) != STATUS_SUCCESS) {
+            SecureZeroMemory(seed, sizeof(seed));
+            free(ek_blob);
+            return FALSE;
+        }
+        if (BCryptImportKeyPair(h_rsa_alg, NULL, BCRYPT_RSAPUBLIC_BLOB, &h_ek_key, ek_blob, ek_blob_size, 0) != STATUS_SUCCESS) {
+            BCryptCloseAlgorithmProvider(h_rsa_alg, 0);
+            SecureZeroMemory(seed, sizeof(seed));
+            free(ek_blob);
+            return FALSE;
+        }
+
+        BCRYPT_OAEP_PADDING_INFO oaep = { 0 };
+        oaep.pszAlgId = oaep_alg;
+        oaep.pbLabel = (PUCHAR)"IDENTITY";
+        oaep.cbLabel = 9;
+
+        DWORD enc_secret_len = 0;
+        NTSTATUS status = BCryptEncrypt(h_ek_key, seed, digest_len, &oaep, NULL, 0, out_secret, 1024, &enc_secret_len, BCRYPT_PAD_OAEP);
         BCryptDestroyKey(h_ek_key);
-        return FALSE;
+        BCryptCloseAlgorithmProvider(h_rsa_alg, 0);
+        free(ek_blob);
+        if (status != STATUS_SUCCESS || enc_secret_len == 0 || enc_secret_len > 1024) {
+            SecureZeroMemory(seed, sizeof(seed));
+            return FALSE;
+        }
+        *out_secret_size = (UINT16)enc_secret_len;
+    }
+    else {
+        if (ek_blob_size < sizeof(BCRYPT_ECCKEY_BLOB)) {
+            free(ek_blob);
+            return FALSE;
+        }
+        BCRYPT_ECCKEY_BLOB* ek_hdr = (BCRYPT_ECCKEY_BLOB*)ek_blob;
+        DWORD coord_len = ek_hdr->cbKey;
+        if (ek_blob_size < sizeof(BCRYPT_ECCKEY_BLOB) + 2 * coord_len) {
+            free(ek_blob);
+            return FALSE;
+        }
+
+        LPCWSTR ecdh_alg = NULL;
+        DWORD ecdh_magic = 0;
+        DWORD key_bits = 0;
+        if (coord_len == 32) { ecdh_alg = BCRYPT_ECDH_P256_ALGORITHM; ecdh_magic = BCRYPT_ECDH_PUBLIC_P256_MAGIC; key_bits = 256; }
+        else if (coord_len == 48) { ecdh_alg = BCRYPT_ECDH_P384_ALGORITHM; ecdh_magic = BCRYPT_ECDH_PUBLIC_P384_MAGIC; key_bits = 384; }
+        else if (coord_len == 66) { ecdh_alg = BCRYPT_ECDH_P521_ALGORITHM; ecdh_magic = BCRYPT_ECDH_PUBLIC_P521_MAGIC; key_bits = 521; }
+        if (!ecdh_alg) {
+            free(ek_blob);
+            return FALSE;
+        }
+
+        ek_hdr->dwMagic = ecdh_magic;
+        const BYTE* ek_x = ek_blob + sizeof(BCRYPT_ECCKEY_BLOB);
+
+        BCRYPT_ALG_HANDLE h_ecdh = NULL;
+        BCRYPT_KEY_HANDLE h_ek_pub = NULL;
+        BCRYPT_KEY_HANDLE h_eph = NULL;
+        BCRYPT_SECRET_HANDLE h_secret = NULL;
+        BOOL ecc_ok = FALSE;
+
+        if (BCryptOpenAlgorithmProvider(&h_ecdh, ecdh_alg, NULL, 0) == STATUS_SUCCESS) {
+            if (BCryptImportKeyPair(h_ecdh, NULL, BCRYPT_ECCPUBLIC_BLOB, &h_ek_pub, ek_blob, ek_blob_size, 0) == STATUS_SUCCESS &&
+                BCryptGenerateKeyPair(h_ecdh, &h_eph, key_bits, 0) == STATUS_SUCCESS &&
+                BCryptFinalizeKeyPair(h_eph, 0) == STATUS_SUCCESS) {
+
+                BYTE eph_pub_buf[256];
+                DWORD eph_pub_size = 0;
+                if (BCryptExportKey(h_eph, NULL, BCRYPT_ECCPUBLIC_BLOB, eph_pub_buf, sizeof(eph_pub_buf), &eph_pub_size, 0) == STATUS_SUCCESS &&
+                    eph_pub_size >= sizeof(BCRYPT_ECCKEY_BLOB) + 2 * coord_len) {
+
+                    const BYTE* eph_x = eph_pub_buf + sizeof(BCRYPT_ECCKEY_BLOB);
+                    const BYTE* eph_y = eph_x + coord_len;
+
+                    if (BCryptSecretAgreement(h_eph, h_ek_pub, &h_secret, 0) == STATUS_SUCCESS) {
+                        BYTE raw_z[128];
+                        DWORD raw_z_len = 0;
+                        if (BCryptDeriveKey(h_secret, BCRYPT_KDF_RAW_SECRET, NULL, raw_z, sizeof(raw_z), &raw_z_len, 0) == STATUS_SUCCESS &&
+                            raw_z_len == coord_len) {
+
+                            BYTE z_be[128];
+                            for (DWORD i = 0; i < coord_len; i++) {
+                                z_be[i] = raw_z[coord_len - 1 - i];
+                            }
+                            SecureZeroMemory(raw_z, sizeof(raw_z));
+
+                            if (tcg_kdfe(ek_name_alg, z_be, coord_len, "IDENTITY", eph_x, coord_len, ek_x, coord_len, digest_len * 8, seed)) {
+                                buf_builder sb;
+                                init_builder(&sb, out_secret, 1024);
+                                write_2b(&sb, eph_x, (UINT16)coord_len);
+                                write_2b(&sb, eph_y, (UINT16)coord_len);
+                                *out_secret_size = (UINT16)sb.write_pos;
+                                ecc_ok = TRUE;
+                            }
+                            SecureZeroMemory(z_be, sizeof(z_be));
+                        }
+                        BCryptDestroySecret(h_secret);
+                    }
+                }
+            }
+            if (h_eph) BCryptDestroyKey(h_eph);
+            if (h_ek_pub) BCryptDestroyKey(h_ek_pub);
+            BCryptCloseAlgorithmProvider(h_ecdh, 0);
+        }
+        free(ek_blob);
+        if (!ecc_ok) {
+            SecureZeroMemory(seed, sizeof(seed));
+            return FALSE;
+        }
     }
 
-    BCRYPT_OAEP_PADDING_INFO oaep = { 0 };
-    oaep.pszAlgId = BCRYPT_SHA256_ALGORITHM;
-    oaep.pbLabel = (PUCHAR)"IDENTITY";
-    oaep.cbLabel = 9;
-
-    DWORD enc_secret_len = 0;
-    NTSTATUS status = BCryptEncrypt(h_ek_key, seed, sizeof(seed), &oaep, NULL, 0, out_secret, 1024, &enc_secret_len, BCRYPT_PAD_OAEP);
-    BCryptDestroyKey(h_ek_key);
-    if (status != STATUS_SUCCESS || enc_secret_len == 0 || enc_secret_len > 1024) {
+    BYTE hmac_key[48] = { 0 };
+    if (!tcg_kdfa(ek_name_alg, seed, digest_len, "INTEGRITY", NULL, 0, NULL, 0, digest_len * 8, hmac_key)) {
         SecureZeroMemory(seed, sizeof(seed));
         return FALSE;
     }
-    *out_secret_size = (UINT16)enc_secret_len;
 
-    BYTE hmac_input[18];
-    patch_32(hmac_input, 0, 1);
-    memcpy(hmac_input + 4, "INTEGRITY", 10);
-    patch_32(hmac_input, 14, 256);
-    BYTE hmac_key[32];
-    if (!hmac_sha256(seed, sizeof(seed), hmac_input, sizeof(hmac_input), hmac_key)) {
-        SecureZeroMemory(seed, sizeof(seed));
-        return FALSE;
-    }
-
-    BYTE storage_input[128];
-    patch_32(storage_input, 0, 1);
-    memcpy(storage_input + 4, "STORAGE", 8);
-    memcpy(storage_input + 12, ak_name, ak_name_size);
-    patch_32(storage_input, 12 + ak_name_size, 128);
-    BYTE sym_key_full[32];
-    if (!hmac_sha256(seed, sizeof(seed), storage_input, 16 + ak_name_size, sym_key_full)) {
+    BYTE sym_key[32] = { 0 };
+    if (!tcg_kdfa(ek_name_alg, seed, digest_len, "STORAGE", ak_name, ak_name_size, NULL, 0, ek_sym_bits, sym_key)) {
         SecureZeroMemory(seed, sizeof(seed));
         SecureZeroMemory(hmac_key, sizeof(hmac_key));
         return FALSE;
     }
-
-    BYTE sym_key[16];
-    memcpy(sym_key, sym_key_full, 16);
     SecureZeroMemory(seed, sizeof(seed));
-    SecureZeroMemory(sym_key_full, sizeof(sym_key_full));
 
     BYTE pt[64] = { 0 };
-    pt[0] = (challenge_size >> 8) & 0xFF;
-    pt[1] = challenge_size & 0xFF;
+    pt[0] = (BYTE)((challenge_size >> 8) & 0xFF);
+    pt[1] = (BYTE)(challenge_size & 0xFF);
     memcpy(pt + 2, challenge, challenge_size);
     UINT32 pt_len = 2 + challenge_size;
 
@@ -1118,7 +1459,7 @@ static BOOL local_software_make_credential(
     BYTE pad[16] = { 0 };
     UINT32 pos = 0;
     while (pos < pt_len) {
-        if (!aes_128_ecb_encrypt_block(sym_key, iv, pad)) {
+        if (!aes_ecb_encrypt_block(sym_key, sym_key_bytes, iv, pad)) {
             SecureZeroMemory(sym_key, sizeof(sym_key));
             SecureZeroMemory(hmac_key, sizeof(hmac_key));
             return FALSE;
@@ -1133,21 +1474,22 @@ static BOOL local_software_make_credential(
     }
     SecureZeroMemory(sym_key, sizeof(sym_key));
 
-    BYTE hmac_target[128];
+    BYTE hmac_target[160];
     memcpy(hmac_target, ct, pt_len);
     memcpy(hmac_target + pt_len, ak_name, ak_name_size);
-    BYTE outer_hmac[32];
-    if (!hmac_sha256(hmac_key, sizeof(hmac_key), hmac_target, pt_len + ak_name_size, outer_hmac)) {
+    BYTE outer_hmac[48] = { 0 };
+    LPCWSTR hmac_alg = (ek_name_alg == TPM_ALG_SHA384) ? BCRYPT_SHA384_ALGORITHM : BCRYPT_SHA256_ALGORITHM;
+    if (!hmac_hash(hmac_alg, digest_len, hmac_key, digest_len, hmac_target, pt_len + ak_name_size, outer_hmac)) {
         SecureZeroMemory(hmac_key, sizeof(hmac_key));
         return FALSE;
     }
     SecureZeroMemory(hmac_key, sizeof(hmac_key));
 
-    out_blob[0] = 0x00;
-    out_blob[1] = 0x20;
-    memcpy(out_blob + 2, outer_hmac, 32);
-    memcpy(out_blob + 34, ct, pt_len);
-    *out_blob_size = (UINT16)(34 + pt_len);
+    out_blob[0] = (BYTE)((digest_len >> 8) & 0xFF);
+    out_blob[1] = (BYTE)(digest_len & 0xFF);
+    memcpy(out_blob + 2, outer_hmac, digest_len);
+    memcpy(out_blob + 2 + digest_len, ct, pt_len);
+    *out_blob_size = (UINT16)(2 + digest_len + pt_len);
     return TRUE;
 }
 
@@ -1274,7 +1616,7 @@ static BOOL tpm_enumerate_persistent_handles(TBS_HCONTEXT h_tbs_context, UINT32*
     write_16(&b, TPM_ST_NO_SESSIONS);
     write_32(&b, 0);
     write_32(&b, TPM_CC_GetCapability);
-    write_32(&b, 0x00000001);
+    write_32(&b, TPM_CAP_HANDLES);
     write_32(&b, 0x81000000);
     write_32(&b, 64);
     patch_32(cmd, 2, b.write_pos);
@@ -1290,7 +1632,7 @@ static BOOL tpm_enumerate_persistent_handles(TBS_HCONTEXT h_tbs_context, UINT32*
     if (read_32(&p) != 0) return FALSE;
 
     read_8(&p);
-    if (read_32(&p) != 0x00000001) return FALSE;
+    if (read_32(&p) != TPM_CAP_HANDLES) return FALSE;
 
     UINT32 count = read_32(&p);
     if (count > 64) count = 64;
@@ -1303,10 +1645,216 @@ static BOOL tpm_enumerate_persistent_handles(TBS_HCONTEXT h_tbs_context, UINT32*
     return TRUE;
 }
 
+static void get_ek_policy_params_from_public(const BYTE* ek_pub_tpm2b, DWORD size, UINT16* out_name_alg, UINT16* out_sym_bits) {
+    *out_name_alg = TPM_ALG_SHA256;
+    *out_sym_bits = 128;
+    if (!ek_pub_tpm2b || size < 10) return;
+
+    UINT16 type = (UINT16)((ek_pub_tpm2b[2] << 8) | ek_pub_tpm2b[3]);
+    UINT16 name_alg = (UINT16)((ek_pub_tpm2b[4] << 8) | ek_pub_tpm2b[5]);
+    if (name_alg == TPM_ALG_SHA256 || name_alg == TPM_ALG_SHA384) {
+        *out_name_alg = name_alg;
+    }
+    if (type == TPM_ALG_ECC) {
+        UINT16 c = 0, s = 128, n = 0;
+        BYTE* x = NULL, * y = NULL;
+        UINT16 xs = 0, ys = 0;
+        if (parse_tpm2b_public_ecc_ex(ek_pub_tpm2b, size, &n, &s, &c, &x, &xs, &y, &ys)) {
+            *out_sym_bits = s;
+            free(x);
+            free(y);
+        }
+    }
+}
+
+static BOOL tpm_acquire_ek_handle_for_cert(
+    TBS_HCONTEXT h_tbs_context,
+    PCCERT_CONTEXT ek_cert,
+    UINT32* out_ek_handle,
+    BOOL* out_is_transient,
+    UINT16* out_name_alg,
+    UINT16* out_sym_bits)
+{
+    if (!h_tbs_context || !ek_cert || !out_ek_handle || !out_is_transient) return FALSE;
+    *out_ek_handle = 0;
+    *out_is_transient = FALSE;
+    if (out_name_alg) *out_name_alg = TPM_ALG_SHA256;
+    if (out_sym_bits) *out_sym_bits = 128;
+
+    UINT32 handles[64] = { 0 };
+    UINT32 handle_count = 0;
+    if (tpm_enumerate_persistent_handles(h_tbs_context, handles, &handle_count)) {
+        for (UINT32 i = 0; i < handle_count; i++) {
+            if (handles[i] >= 0x81010000 && handles[i] <= 0x810100FF) {
+                BYTE* ek_pub_tpm2b = NULL;
+                DWORD ek_pub_tpm2b_size = 0;
+                if (tpm_read_public_area(h_tbs_context, handles[i], &ek_pub_tpm2b, &ek_pub_tpm2b_size)) {
+                    DWORD bcrypt_blob_size = 0;
+                    BYTE* bcrypt_blob = tpm_public_to_bcrypt_blob(ek_pub_tpm2b, ek_pub_tpm2b_size, &bcrypt_blob_size);
+                    if (bcrypt_blob) {
+                        if (ekpub_matches_cert(ek_cert, bcrypt_blob, bcrypt_blob_size)) {
+                            UINT16 na = TPM_ALG_SHA256, sb = 128;
+                            get_ek_policy_params_from_public(ek_pub_tpm2b, ek_pub_tpm2b_size, &na, &sb);
+                            if (out_name_alg) *out_name_alg = na;
+                            if (out_sym_bits) *out_sym_bits = sb;
+                            *out_ek_handle = handles[i];
+                            *out_is_transient = FALSE;
+                            free(bcrypt_blob);
+                            free(ek_pub_tpm2b);
+                            return TRUE;
+                        }
+                        free(bcrypt_blob);
+                    }
+                    free(ek_pub_tpm2b);
+                }
+            }
+        }
+    }
+
+    for (int t = 0; t < 10; t++) {
+        UINT32 h = 0;
+        BOOL created = FALSE;
+        switch (t) {
+        case 0: created = tpm_create_primary_ek_rsa_template(h_tbs_context, 0x000300B2, 256, &h); break;
+        case 1: created = tpm_create_primary_ek_rsa_template(h_tbs_context, 0x000300F2, 256, &h); break;
+        case 2: created = tpm_create_primary_ek_rsa_template(h_tbs_context, 0x000300B2, 0, &h); break;
+        case 3: created = tpm_create_primary_ek_from_nv_template(h_tbs_context, 0x01c00004, 0x01c00003, &h); break;
+        case 4: created = tpm_create_primary_ek_ecc_p256_template(h_tbs_context, 0x000300B2, 32, &h); break;
+        case 5: created = tpm_create_primary_ek_ecc_p256_template(h_tbs_context, 0x000300F2, 32, &h); break;
+        case 6: created = tpm_create_primary_ek_ecc_p256_template(h_tbs_context, 0x000300B2, 0, &h); break;
+        case 7: created = tpm_create_primary_ek_from_nv_template(h_tbs_context, 0x01c0000c, 0x01c0000b, &h); break;
+        case 8: created = tpm_create_primary_ek_ecc_p384_template(h_tbs_context, 0x000300B2, 48, &h); break;
+        case 9: created = tpm_create_primary_ek_ecc_p384_template(h_tbs_context, 0x000300B2, 0, &h); break;
+        }
+        if (!created || h == 0) continue;
+
+        BYTE* ek_pub_tpm2b = NULL;
+        DWORD ek_pub_tpm2b_size = 0;
+        BOOL matched = FALSE;
+        if (tpm_read_public_area(h_tbs_context, h, &ek_pub_tpm2b, &ek_pub_tpm2b_size)) {
+            DWORD bcrypt_blob_size = 0;
+            BYTE* bcrypt_blob = tpm_public_to_bcrypt_blob(ek_pub_tpm2b, ek_pub_tpm2b_size, &bcrypt_blob_size);
+            if (bcrypt_blob) {
+                if (ekpub_matches_cert(ek_cert, bcrypt_blob, bcrypt_blob_size)) {
+                    UINT16 na = TPM_ALG_SHA256, sb = 128;
+                    get_ek_policy_params_from_public(ek_pub_tpm2b, ek_pub_tpm2b_size, &na, &sb);
+                    if (out_name_alg) *out_name_alg = na;
+                    if (out_sym_bits) *out_sym_bits = sb;
+                    *out_ek_handle = h;
+                    *out_is_transient = TRUE;
+                    matched = TRUE;
+                }
+                free(bcrypt_blob);
+            }
+            free(ek_pub_tpm2b);
+        }
+        if (matched) return TRUE;
+        tpm_flush_context(h_tbs_context, h);
+    }
+
+    return FALSE;
+}
+
+BOOL tpm_find_matching_ek_pub(PCCERT_CONTEXT ekCert, BYTE** outEkPub, DWORD* outEkPubSize) {
+    if (!ekCert || !outEkPub || !outEkPubSize) return FALSE;
+    *outEkPub = NULL;
+    *outEkPubSize = 0;
+
+    TBS_CONTEXT_PARAMS2 params = { 0 };
+    params.version = TBS_CONTEXT_VERSION_TWO;
+    params.includeTpm20 = 1;
+    TBS_HCONTEXT h_tbs = 0;
+    if (Tbsi_Context_Create((PCTBS_CONTEXT_PARAMS)&params, &h_tbs) == TBS_SUCCESS) {
+        UINT32 ek_handle = 0;
+        BOOL is_transient = FALSE;
+        if (tpm_acquire_ek_handle_for_cert(h_tbs, ekCert, &ek_handle, &is_transient, NULL, NULL)) {
+            BYTE* ek_pub_tpm2b = NULL;
+            DWORD ek_pub_tpm2b_size = 0;
+            if (tpm_read_public_area(h_tbs, ek_handle, &ek_pub_tpm2b, &ek_pub_tpm2b_size)) {
+                DWORD blob_size = 0;
+                BYTE* blob = tpm_public_to_bcrypt_blob(ek_pub_tpm2b, ek_pub_tpm2b_size, &blob_size);
+                if (blob) {
+                    *outEkPub = blob;
+                    *outEkPubSize = blob_size;
+                }
+                free(ek_pub_tpm2b);
+            }
+            if (is_transient) tpm_flush_context(h_tbs, ek_handle);
+        }
+        Tbsip_Context_Close(h_tbs);
+        if (*outEkPub) return TRUE;
+    }
+
+    NCRYPT_PROV_HANDLE h_prov = 0;
+    if (NCryptOpenStorageProvider(&h_prov, MS_PLATFORM_CRYPTO_PROVIDER, 0) == ERROR_SUCCESS) {
+        DWORD sz = 0;
+        if (NCryptGetProperty(h_prov, NCRYPT_PCP_EKPUB_PROPERTY, NULL, 0, &sz, 0) == ERROR_SUCCESS && sz > 0) {
+            BYTE* pcp_ek = (BYTE*)malloc(sz);
+            if (pcp_ek) {
+                DWORD pcp_size = 0;
+                if (NCryptGetProperty(h_prov, NCRYPT_PCP_EKPUB_PROPERTY, pcp_ek, sz, &pcp_size, 0) == ERROR_SUCCESS &&
+                    ekpub_matches_cert(ekCert, pcp_ek, pcp_size)) {
+                    *outEkPub = pcp_ek;
+                    *outEkPubSize = pcp_size;
+                    pcp_ek = NULL;
+                }
+                free(pcp_ek);
+            }
+        }
+        NCryptFreeObject(h_prov);
+    }
+
+    return (*outEkPub != NULL);
+}
+
+BOOL tpm_compute_amd_ek_lookup_hashes(const BYTE* ekPub, DWORD ekPubSize, char outHex64[65], char outHex32[33]) {
+    if (outHex64) outHex64[0] = '\0';
+    if (outHex32) outHex32[0] = '\0';
+    if (!ekPub || ekPubSize < sizeof(BCRYPT_RSAKEY_BLOB)) return FALSE;
+
+    const BCRYPT_RSAKEY_BLOB* hdr = (const BCRYPT_RSAKEY_BLOB*)ekPub;
+    if (hdr->Magic != BCRYPT_RSAPUBLIC_MAGIC || hdr->cbModulus == 0 ||
+        ekPubSize < sizeof(BCRYPT_RSAKEY_BLOB) + hdr->cbPublicExp + hdr->cbModulus) {
+        return FALSE;
+    }
+
+    const BYTE* exp_bytes = ekPub + sizeof(BCRYPT_RSAKEY_BLOB);
+    DWORD exp_val = 0;
+    for (DWORD i = 0; i < hdr->cbPublicExp; i++) {
+        exp_val = (exp_val << 8) | exp_bytes[i];
+    }
+
+    const BYTE* mod_bytes = exp_bytes + hdr->cbPublicExp;
+    DWORD buf_len = 8 + hdr->cbModulus;
+    BYTE* buf = (BYTE*)malloc(buf_len);
+    if (!buf) return FALSE;
+
+    buf[0] = 0x00; buf[1] = 0x00; buf[2] = 0x22; buf[3] = 0x22;
+    patch_32(buf, 4, exp_val);
+    memcpy(buf + 8, mod_bytes, hdr->cbModulus);
+
+    BYTE digest[32];
+    BOOL ok = calculate_sha256(buf, buf_len, digest);
+    free(buf);
+    if (!ok) return FALSE;
+
+    if (outHex64) {
+        for (int i = 0; i < 32; i++) StringCchPrintfA(outHex64 + i * 2, 3, "%02X", digest[i]);
+        outHex64[64] = '\0';
+    }
+    if (outHex32) {
+        for (int i = 0; i < 16; i++) StringCchPrintfA(outHex32 + i * 2, 3, "%02X", digest[i]);
+        outHex32[32] = '\0';
+    }
+    return TRUE;
+}
+
 static BOOL execute_possession_challenge(
     TBS_HCONTEXT h_tbs_context,
     PCCERT_CONTEXT ek_cert,
     UINT32 ek_handle,
+    UINT16 ek_name_alg,
+    UINT16 ek_sym_bits,
     UINT32 ak_handle,
     const BYTE* ak_name,
     UINT16 ak_name_size,
@@ -1315,7 +1863,7 @@ static BOOL execute_possession_challenge(
     if (!h_tbs_context || !ek_cert || ek_handle == 0 || ak_handle == 0 || !ak_name || ak_name_size == 0) return FALSE;
 
     UINT32 policy_session = 0;
-    if (!tpm_start_auth_session(h_tbs_context, &policy_session)) return FALSE;
+    if (!tpm_start_auth_session(h_tbs_context, ek_name_alg, &policy_session)) return FALSE;
 
     if (!tpm_policy_secret(h_tbs_context, policy_session)) {
         tpm_flush_context(h_tbs_context, policy_session);
@@ -1332,7 +1880,7 @@ static BOOL execute_possession_challenge(
     UINT16 blob_size = 0;
     BYTE secret[1024];
     UINT16 secret_size = 0;
-    if (!local_software_make_credential(ek_cert, challenge, sizeof(challenge), ak_name, ak_name_size, blob, &blob_size, secret, &secret_size)) {
+    if (!local_software_make_credential(ek_cert, ek_name_alg, ek_sym_bits, challenge, sizeof(challenge), ak_name, ak_name_size, blob, &blob_size, secret, &secret_size)) {
         SecureZeroMemory(challenge, sizeof(challenge));
         tpm_flush_context(h_tbs_context, policy_session);
         return FALSE;
@@ -1442,12 +1990,8 @@ static void parse_platform_type_string(TPMINFO* info) {
         if (i > 0) {
             StringCchCopyA(info->manufacturerIdText, _countof(info->manufacturerIdText), vendor);
             DWORD mfg_id = 0;
-            for (int k = 0; k < i; k++) {
-                mfg_id = (mfg_id << 8) | (BYTE)vendor[k];
-            }
-            for (int k = i; k < 4; k++) {
-                mfg_id = (mfg_id << 8);
-            }
+            for (int k = 0; k < i; k++) mfg_id = (mfg_id << 8) | (BYTE)vendor[k];
+            for (int k = i; k < 4; k++) mfg_id = (mfg_id << 8);
             info->manufacturerId = mfg_id;
         }
     }
@@ -1538,19 +2082,16 @@ BOOL get_tpm_info_via_ncrypt(TPMINFO* info) {
                     BYTE* ek_pub_tpm2b = NULL;
                     DWORD ek_pub_tpm2b_size = 0;
                     if (tpm_read_public_area(h_tbs_context, handles[i], &ek_pub_tpm2b, &ek_pub_tpm2b_size)) {
-                        if (ek_pub_tpm2b_size >= 4 && ((ek_pub_tpm2b[2] << 8) | ek_pub_tpm2b[3]) == TPM_ALG_RSA) {
-                            DWORD bcrypt_blob_size = 0;
-                            BYTE* bcrypt_blob = tpm_public_to_bcrypt_blob(ek_pub_tpm2b, ek_pub_tpm2b_size, &bcrypt_blob_size);
-                            if (bcrypt_blob) {
-                                info->ekPub = bcrypt_blob;
-                                info->ekPubSize = bcrypt_blob_size;
-                                sha256_hex(info->ekPub, info->ekPubSize, info->ekPubSha256);
-                                nvram_success = TRUE;
-                            }
-                            free(ek_pub_tpm2b);
-                            break;
+                        DWORD bcrypt_blob_size = 0;
+                        BYTE* bcrypt_blob = tpm_public_to_bcrypt_blob(ek_pub_tpm2b, ek_pub_tpm2b_size, &bcrypt_blob_size);
+                        if (bcrypt_blob) {
+                            info->ekPub = bcrypt_blob;
+                            info->ekPubSize = bcrypt_blob_size;
+                            sha256_hex(info->ekPub, info->ekPubSize, info->ekPubSha256);
+                            nvram_success = TRUE;
                         }
                         free(ek_pub_tpm2b);
+                        if (nvram_success) break;
                     }
                 }
             }
@@ -1610,7 +2151,7 @@ static void load_certs_from_pcp_property_store(NCRYPT_PROV_HANDLE h_prov, LPCWST
     if (s == ERROR_SUCCESS && h_pcp_store) {
         PCCERT_CONTEXT c = NULL;
         while ((c = CertEnumCertificatesInStore(h_pcp_store, c)) != NULL) {
-            CertAddCertificateContextToStore(h_store_to_add_to, c, CERT_STORE_ADD_NEW, NULL);
+            CertAddCertificateContextToStore(h_store_to_add_to, c, CERT_STORE_ADD_USE_EXISTING, NULL);
         }
         CertCloseStore(h_pcp_store, 0);
     }
@@ -1727,13 +2268,141 @@ BOOL build_candidate_issuer_store(HCERTSTORE h_cab_store, HCERTSTORE h_ek_store,
     load_pcp_intermediate_certs(h_store);
 
     import_system_store_to_candidate_store(L"CA", h_store);
-    import_system_store_to_candidate_store(L"ROOT", h_store);
 
     *out_store = h_store;
     return TRUE;
 }
 
-static BOOL tpm_quote(TBS_HCONTEXT h_tbs_context, UINT32 ak_handle, const BYTE* nonce, UINT16 nonce_size, BYTE* out_attest, UINT16* out_attest_size, BYTE* out_sig, UINT16* out_sig_size) {
+static BOOL tpm_query_pcr_allocations(TBS_HCONTEXT h_tbs_context, BOOL* out_sha1_alloc, BOOL* out_sha256_alloc) {
+    if (out_sha1_alloc) *out_sha1_alloc = FALSE;
+    if (out_sha256_alloc) *out_sha256_alloc = FALSE;
+    if (!h_tbs_context) return FALSE;
+
+    BYTE cmd[128];
+    buf_builder b;
+    init_builder(&b, cmd, sizeof(cmd));
+
+    write_16(&b, TPM_ST_NO_SESSIONS);
+    write_32(&b, 0);
+    write_32(&b, TPM_CC_GetCapability);
+    write_32(&b, TPM_CAP_PCRS);
+    write_32(&b, 0);
+    write_32(&b, 16);
+    patch_32(cmd, 2, b.write_pos);
+
+    BYTE resp[4096];
+    UINT32 resp_size = sizeof(resp);
+    if (!send_tpm_command(h_tbs_context, cmd, b.write_pos, resp, &resp_size) || resp_size < 19) return FALSE;
+
+    buf_parser p;
+    init_parser(&p, resp, resp_size);
+    read_16(&p); read_32(&p);
+    if (read_32(&p) != 0) return FALSE;
+
+    read_8(&p);
+    if (read_32(&p) != TPM_CAP_PCRS) return FALSE;
+
+    UINT32 count = read_32(&p);
+    if (count > 16) count = 16;
+
+    for (UINT32 i = 0; i < count; i++) {
+        if (p.size - p.read_pos < 3) return FALSE;
+        UINT16 hash_alg = read_16(&p);
+        BYTE sz_select = read_8(&p);
+        if (p.size - p.read_pos < sz_select) return FALSE;
+        BOOL any_set = FALSE;
+        for (BYTE j = 0; j < sz_select; j++) {
+            if (read_8(&p) != 0) any_set = TRUE;
+        }
+        if (any_set) {
+            if (hash_alg == TPM_ALG_SHA1 && out_sha1_alloc) *out_sha1_alloc = TRUE;
+            if (hash_alg == TPM_ALG_SHA256 && out_sha256_alloc) *out_sha256_alloc = TRUE;
+        }
+    }
+    return TRUE;
+}
+
+static BOOL tpm_pcr_read_bank(TBS_HCONTEXT h_tbs_context, UINT16 hash_alg, BYTE out_pcrs[24][32], BOOL out_valid[24]) {
+    if (!h_tbs_context || !out_pcrs || !out_valid) return FALSE;
+    memset(out_valid, 0, sizeof(BOOL) * 24);
+
+    BYTE remaining = 0xFF;
+    int attempts = 0;
+    while (remaining != 0 && attempts++ < 8) {
+        BYTE cmd[128];
+        buf_builder b;
+        init_builder(&b, cmd, sizeof(cmd));
+
+        write_16(&b, TPM_ST_NO_SESSIONS);
+        write_32(&b, 0);
+        write_32(&b, TPM_CC_PCR_Read);
+        write_32(&b, 1);
+        write_16(&b, hash_alg);
+        write_8(&b, 3);
+        write_8(&b, remaining);
+        write_8(&b, 0x00);
+        write_8(&b, 0x00);
+        patch_32(cmd, 2, b.write_pos);
+
+        BYTE resp[4096];
+        UINT32 resp_size = sizeof(resp);
+        if (!send_tpm_command(h_tbs_context, cmd, b.write_pos, resp, &resp_size) || resp_size < 20) return FALSE;
+
+        buf_parser p;
+        init_parser(&p, resp, resp_size);
+        read_16(&p); read_32(&p);
+        if (read_32(&p) != 0) return FALSE;
+
+        read_32(&p);
+        UINT32 sel_count = read_32(&p);
+        if (sel_count == 0 || sel_count > 8) return FALSE;
+
+        BYTE returned_mask = 0;
+        for (UINT32 i = 0; i < sel_count; i++) {
+            if (p.size - p.read_pos < 3) return FALSE;
+            UINT16 alg = read_16(&p);
+            BYTE sz = read_8(&p);
+            if (p.size - p.read_pos < sz) return FALSE;
+            for (BYTE j = 0; j < sz; j++) {
+                BYTE b_val = read_8(&p);
+                if (alg == hash_alg && j == 0) returned_mask = b_val;
+            }
+        }
+        if (returned_mask == 0) break;
+
+        UINT32 digest_count = read_32(&p);
+        UINT32 idx = 0;
+        for (int bit = 0; bit < 8; bit++) {
+            if (returned_mask & (1U << bit)) {
+                if (idx >= digest_count || p.size - p.read_pos < 2) return FALSE;
+                UINT16 dsz = read_16(&p);
+                if (dsz == 0 || dsz > 32 || p.size - p.read_pos < dsz) return FALSE;
+                read_buf(&p, out_pcrs[bit], dsz);
+                out_valid[bit] = TRUE;
+                remaining &= (BYTE)~(1U << bit);
+                idx++;
+            }
+        }
+    }
+
+    for (int bit = 0; bit < 8; bit++) {
+        if (out_valid[bit]) return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL tpm_quote_banks(
+    TBS_HCONTEXT h_tbs_context,
+    UINT32 ak_handle,
+    const BYTE* nonce,
+    UINT16 nonce_size,
+    BOOL include_sha1,
+    BYTE pcr_mask_byte0,
+    BYTE* out_attest,
+    UINT16* out_attest_size,
+    BYTE* out_sig,
+    UINT16* out_sig_size)
+{
     if (!h_tbs_context || ak_handle == 0 || !nonce || nonce_size == 0) return FALSE;
     if (out_attest_size) *out_attest_size = 0;
     if (out_sig_size) *out_sig_size = 0;
@@ -1754,12 +2423,28 @@ static BOOL tpm_quote(TBS_HCONTEXT h_tbs_context, UINT32 ak_handle, const BYTE* 
     write_2b(&b, nonce, nonce_size);
     write_16(&b, TPM_ALG_NULL);
 
-    write_32(&b, 1);
-    write_16(&b, TPM_ALG_SHA256);
-    write_8(&b, 3);
-    write_8(&b, 0x80);
-    write_8(&b, 0x00);
-    write_8(&b, 0x00);
+    if (include_sha1) {
+        write_32(&b, 2);
+        write_16(&b, TPM_ALG_SHA1);
+        write_8(&b, 3);
+        write_8(&b, pcr_mask_byte0);
+        write_8(&b, 0x00);
+        write_8(&b, 0x00);
+
+        write_16(&b, TPM_ALG_SHA256);
+        write_8(&b, 3);
+        write_8(&b, pcr_mask_byte0);
+        write_8(&b, 0x00);
+        write_8(&b, 0x00);
+    }
+    else {
+        write_32(&b, 1);
+        write_16(&b, TPM_ALG_SHA256);
+        write_8(&b, 3);
+        write_8(&b, pcr_mask_byte0);
+        write_8(&b, 0x00);
+        write_8(&b, 0x00);
+    }
 
     patch_32(cmd, 2, b.write_pos);
 
@@ -1833,20 +2518,27 @@ static BOOL verify_quote_signature(const BYTE* attest_bytes, UINT16 attest_size,
     return (status == STATUS_SUCCESS);
 }
 
-static BOOL parse_and_verify_attest_structure(
+typedef struct {
+    UINT16 hashAlg;
+    BYTE maskByte0;
+} QUOTE_PCR_SEL;
+
+static BOOL parse_and_verify_attest_structure_ex(
     const BYTE* attest_bytes, UINT16 attest_size,
     const BYTE* expected_nonce, UINT16 expected_nonce_size,
     const BYTE* expected_qn, UINT16 expected_qn_size,
-    BYTE* out_pcr_digest, UINT16* out_pcr_digest_size)
+    QUOTE_PCR_SEL out_sels[4],
+    UINT32* out_sel_count,
+    BYTE out_pcr_digest[32])
 {
-    if (!attest_bytes || attest_size < 37 || !expected_nonce || expected_nonce_size == 0) return FALSE;
-    if (out_pcr_digest_size) *out_pcr_digest_size = 0;
+    if (!attest_bytes || attest_size < 37 || !expected_nonce || expected_nonce_size == 0 || !out_sel_count || !out_pcr_digest) return FALSE;
+    *out_sel_count = 0;
 
     buf_parser p;
     init_parser(&p, attest_bytes, attest_size);
 
     if (read_32(&p) != 0xFF544347) return FALSE;
-    if (read_16(&p) != 0x8018) return FALSE;     
+    if (read_16(&p) != 0x8018) return FALSE;
 
     UINT16 qualified_signer_size = read_16(&p);
     if (p.size - p.read_pos < qualified_signer_size) return FALSE;
@@ -1879,83 +2571,52 @@ static BOOL parse_and_verify_attest_structure(
 
     read_64(&p);
 
-    if (p.size - p.read_pos < 12) return FALSE;
-    if (read_32(&p) != 1) return FALSE;
-    if (read_16(&p) != TPM_ALG_SHA256) return FALSE;
-    if (read_8(&p) != 3) return FALSE;
-    if (read_8(&p) != 0x80) return FALSE; 
-    if (read_8(&p) != 0x00) return FALSE;
-    if (read_8(&p) != 0x00) return FALSE;
+    if (p.size - p.read_pos < 4) return FALSE;
+    UINT32 sel_count = read_32(&p);
+    if (sel_count == 0 || sel_count > 4) return FALSE;
 
+    for (UINT32 i = 0; i < sel_count; i++) {
+        if (p.size - p.read_pos < 3) return FALSE;
+        UINT16 alg = read_16(&p);
+        BYTE sz = read_8(&p);
+        if (sz == 0 || sz > 4 || p.size - p.read_pos < sz) return FALSE;
+        BYTE mask0 = read_8(&p);
+        for (BYTE j = 1; j < sz; j++) {
+            if (read_8(&p) != 0) return FALSE;
+        }
+        out_sels[i].hashAlg = alg;
+        out_sels[i].maskByte0 = mask0;
+    }
+    *out_sel_count = sel_count;
+
+    if (p.size - p.read_pos < 2) return FALSE;
     UINT16 digest_size = read_16(&p);
     if (digest_size != 32 || p.size - p.read_pos < digest_size) return FALSE;
 
-    if (out_pcr_digest && out_pcr_digest_size) {
-        memcpy(out_pcr_digest, p.buf + p.read_pos, digest_size);
-        *out_pcr_digest_size = digest_size;
-    }
+    read_buf(&p, out_pcr_digest, 32);
     return TRUE;
 }
 
-BOOL tpm_generate_quote_and_verify(TBS_HCONTEXT h_tbs_context, PCCERT_CONTEXT ek_cert, const BYTE* expected_pcr_digest, BOOL* out_quote_verified) {
-    if (!h_tbs_context || !ek_cert || !expected_pcr_digest || !out_quote_verified) return FALSE;
-    *out_quote_verified = FALSE;
+static BOOL tpm_quote_internal(
+    TBS_HCONTEXT h_tbs_context,
+    PCCERT_CONTEXT ek_cert,
+    BOOL dual_bank_0_7,
+    const BYTE* expected_pcr7_digest,
+    TPM_QUOTE_VERIFICATION_RESULT* out_res,
+    BOOL* out_legacy_verified)
+{
+    if (!h_tbs_context || !ek_cert) return FALSE;
+    if (out_res) memset(out_res, 0, sizeof(*out_res));
+    if (out_legacy_verified) *out_legacy_verified = FALSE;
 
-    UINT32 handles[64] = { 0 };
-    UINT32 handle_count = 0;
     UINT32 ek_handle = 0;
     BOOL ek_is_transient = FALSE;
+    UINT16 ek_name_alg = TPM_ALG_SHA256;
+    UINT16 ek_sym_bits = 128;
 
-    if (tpm_enumerate_persistent_handles(h_tbs_context, handles, &handle_count)) {
-        for (UINT32 i = 0; i < handle_count; i++) {
-            if (handles[i] >= 0x81010000 && handles[i] <= 0x810100FF) {
-                BYTE* ek_pub_tpm2b = NULL;
-                DWORD ek_pub_tpm2b_size = 0;
-                if (tpm_read_public_area(h_tbs_context, handles[i], &ek_pub_tpm2b, &ek_pub_tpm2b_size)) {
-                    if (ek_pub_tpm2b_size >= 4 && ((ek_pub_tpm2b[2] << 8) | ek_pub_tpm2b[3]) == TPM_ALG_RSA) {
-                        DWORD bcrypt_blob_size = 0;
-                        BYTE* bcrypt_blob = tpm_public_to_bcrypt_blob(ek_pub_tpm2b, ek_pub_tpm2b_size, &bcrypt_blob_size);
-                        if (bcrypt_blob) {
-                            if (ekpub_matches_cert(ek_cert, bcrypt_blob, bcrypt_blob_size)) {
-                                ek_handle = handles[i];
-                                ek_is_transient = FALSE;
-                                free(bcrypt_blob);
-                                free(ek_pub_tpm2b);
-                                break;
-                            }
-                            free(bcrypt_blob);
-                        }
-                    }
-                    free(ek_pub_tpm2b);
-                }
-            }
-        }
+    if (!tpm_acquire_ek_handle_for_cert(h_tbs_context, ek_cert, &ek_handle, &ek_is_transient, &ek_name_alg, &ek_sym_bits)) {
+        return FALSE;
     }
-
-    if (ek_handle == 0) {
-        UINT32 dynamic_ek_handle = 0;
-        if (tpm_create_primary_ek(h_tbs_context, &dynamic_ek_handle)) {
-            BYTE* ek_pub_tpm2b = NULL;
-            DWORD ek_pub_tpm2b_size = 0;
-            if (tpm_read_public_area(h_tbs_context, dynamic_ek_handle, &ek_pub_tpm2b, &ek_pub_tpm2b_size)) {
-                DWORD bcrypt_blob_size = 0;
-                BYTE* bcrypt_blob = tpm_public_to_bcrypt_blob(ek_pub_tpm2b, ek_pub_tpm2b_size, &bcrypt_blob_size);
-                if (bcrypt_blob) {
-                    if (ekpub_matches_cert(ek_cert, bcrypt_blob, bcrypt_blob_size)) {
-                        ek_handle = dynamic_ek_handle;
-                        ek_is_transient = TRUE;
-                    }
-                    free(bcrypt_blob);
-                }
-                free(ek_pub_tpm2b);
-            }
-            if (ek_handle == 0) {
-                tpm_flush_context(h_tbs_context, dynamic_ek_handle);
-            }
-        }
-    }
-
-    if (ek_handle == 0) return FALSE;
 
     UINT32 ak_handle = 0;
     if (!tpm_create_primary_ak(h_tbs_context, &ak_handle)) {
@@ -1992,7 +2653,7 @@ BOOL tpm_generate_quote_and_verify(TBS_HCONTEXT h_tbs_context, PCCERT_CONTEXT ek
     }
 
     BYTE decrypted_secret[32];
-    if (!execute_possession_challenge(h_tbs_context, ek_cert, ek_handle, ak_handle, computed_ak_name, sizeof(computed_ak_name), decrypted_secret)) {
+    if (!execute_possession_challenge(h_tbs_context, ek_cert, ek_handle, ek_name_alg, ek_sym_bits, ak_handle, computed_ak_name, sizeof(computed_ak_name), decrypted_secret)) {
         free(ak_pub_tpm2b);
         tpm_flush_context(h_tbs_context, ak_handle);
         if (ek_is_transient) tpm_flush_context(h_tbs_context, ek_handle);
@@ -2017,17 +2678,56 @@ BOOL tpm_generate_quote_and_verify(TBS_HCONTEXT h_tbs_context, PCCERT_CONTEXT ek
     calculate_sha256(nonce_binding_input, sizeof(nonce_binding_input), bound_quote_nonce);
     SecureZeroMemory(nonce_binding_input, sizeof(nonce_binding_input));
 
+    BOOL sha1_alloc = FALSE, sha256_alloc = FALSE;
+    tpm_query_pcr_allocations(h_tbs_context, &sha1_alloc, &sha256_alloc);
+
+    BYTE hw_sha1_tmp[24][32] = { 0 };
+    BOOL hw_sha1_valid[24] = { 0 };
+    BYTE hw_sha256_tmp[24][32] = { 0 };
+    BOOL hw_sha256_valid[24] = { 0 };
+    BOOL sha1_readable = FALSE;
+    BOOL sha256_readable = FALSE;
+
+    if (dual_bank_0_7) {
+        sha1_readable = tpm_pcr_read_bank(h_tbs_context, TPM_ALG_SHA1, hw_sha1_tmp, hw_sha1_valid);
+        sha256_readable = tpm_pcr_read_bank(h_tbs_context, TPM_ALG_SHA256, hw_sha256_tmp, hw_sha256_valid);
+        if (out_res) {
+            out_res->sha1AllocatedInTpm = sha1_alloc;
+            out_res->sha256AllocatedInTpm = sha256_alloc;
+            out_res->sha1ReadableViaPcrRead = sha1_readable;
+            for (int p = 0; p < 24; p++) {
+                if (hw_sha1_valid[p]) {
+                    memcpy(out_res->hwSha1[p], hw_sha1_tmp[p], 20);
+                    out_res->hwSha1Valid[p] = TRUE;
+                }
+                if (hw_sha256_valid[p]) {
+                    memcpy(out_res->hwSha256[p], hw_sha256_tmp[p], 32);
+                    out_res->hwSha256Valid[p] = TRUE;
+                }
+            }
+        }
+    }
+
+    BOOL want_sha1_quote = dual_bank_0_7 && (sha1_alloc || sha1_readable);
+    BYTE pcr_mask = dual_bank_0_7 ? 0xFF : 0x80;
+
     BYTE attest_bytes[1024];
     UINT16 attest_size = 0;
     BYTE sig_bytes[512];
     UINT16 sig_size = 0;
 
-    if (!tpm_quote(h_tbs_context, ak_handle, bound_quote_nonce, sizeof(bound_quote_nonce), attest_bytes, &attest_size, sig_bytes, &sig_size)) {
+    if (!tpm_quote_banks(h_tbs_context, ak_handle, bound_quote_nonce, sizeof(bound_quote_nonce), want_sha1_quote, pcr_mask, attest_bytes, &attest_size, sig_bytes, &sig_size)) {
+        if (want_sha1_quote) {
+            if (tpm_quote_banks(h_tbs_context, ak_handle, bound_quote_nonce, sizeof(bound_quote_nonce), FALSE, pcr_mask, attest_bytes, &attest_size, sig_bytes, &sig_size)) {
+                if (out_res) out_res->sha1RefusedInQuote = TRUE;
+            }
+        }
         free(ak_pub_tpm2b);
         tpm_flush_context(h_tbs_context, ak_handle);
         if (ek_is_transient) tpm_flush_context(h_tbs_context, ek_handle);
-        return FALSE;
+        return (out_res && out_res->sha1RefusedInQuote) ? TRUE : FALSE;
     }
+
     tpm_flush_context(h_tbs_context, ak_handle);
 
     if (!verify_quote_signature(attest_bytes, attest_size, sig_bytes, sig_size, ak_pub_tpm2b, ak_pub_tpm2b_size)) {
@@ -2037,19 +2737,232 @@ BOOL tpm_generate_quote_and_verify(TBS_HCONTEXT h_tbs_context, PCCERT_CONTEXT ek
     }
     free(ak_pub_tpm2b);
 
+    QUOTE_PCR_SEL sels[4] = { 0 };
+    UINT32 sel_count = 0;
     BYTE signed_pcr_digest[32];
-    UINT16 signed_pcr_digest_size = 0;
-    if (!parse_and_verify_attest_structure(attest_bytes, attest_size, bound_quote_nonce, sizeof(bound_quote_nonce), expected_ak_qn, sizeof(expected_ak_qn), signed_pcr_digest, &signed_pcr_digest_size)) {
+    if (!parse_and_verify_attest_structure_ex(attest_bytes, attest_size, bound_quote_nonce, sizeof(bound_quote_nonce), expected_ak_qn, sizeof(expected_ak_qn), sels, &sel_count, signed_pcr_digest)) {
         if (ek_is_transient) tpm_flush_context(h_tbs_context, ek_handle);
         return FALSE;
     }
 
-    if (signed_pcr_digest_size == 32) {
-        *out_quote_verified = (memcmp(signed_pcr_digest, expected_pcr_digest, 32) == 0);
+    if (out_res) out_res->quoteSignatureValid = TRUE;
+
+    if (!dual_bank_0_7) {
+        if (sel_count == 1 && sels[0].hashAlg == TPM_ALG_SHA256 && sels[0].maskByte0 == 0x80 && expected_pcr7_digest && out_legacy_verified) {
+            *out_legacy_verified = (memcmp(signed_pcr_digest, expected_pcr7_digest, 32) == 0);
+        }
+    }
+    else if (out_res) {
+        BYTE concat_buf[16 * 32] = { 0 };
+        UINT32 concat_off = 0;
+        BOOL has_sha1_in_quote = FALSE;
+        BOOL has_sha256_in_quote = FALSE;
+        BOOL hw_complete = TRUE;
+
+        for (UINT32 s = 0; s < sel_count; s++) {
+            if (sels[s].hashAlg == TPM_ALG_SHA1) {
+                has_sha1_in_quote = (sels[s].maskByte0 == 0xFF);
+                for (int bit = 0; bit < 8; bit++) {
+                    if (sels[s].maskByte0 & (1U << bit)) {
+                        if (!hw_sha1_valid[bit] || concat_off + 20 > sizeof(concat_buf)) { hw_complete = FALSE; break; }
+                        memcpy(concat_buf + concat_off, hw_sha1_tmp[bit], 20);
+                        concat_off += 20;
+                    }
+                }
+            }
+            else if (sels[s].hashAlg == TPM_ALG_SHA256) {
+                has_sha256_in_quote = (sels[s].maskByte0 == 0xFF);
+                for (int bit = 0; bit < 8; bit++) {
+                    if (sels[s].maskByte0 & (1U << bit)) {
+                        if (!hw_sha256_valid[bit] || concat_off + 32 > sizeof(concat_buf)) { hw_complete = FALSE; break; }
+                        memcpy(concat_buf + concat_off, hw_sha256_tmp[bit], 32);
+                        concat_off += 32;
+                    }
+                }
+            }
+        }
+
+        out_res->sha1Quoted = has_sha1_in_quote;
+        out_res->sha256Quoted = has_sha256_in_quote;
+
+        if (want_sha1_quote && !has_sha1_in_quote) {
+            out_res->sha1RefusedInQuote = TRUE;
+        }
+
+        if (hw_complete && concat_off > 0) {
+            BYTE expected_hw_digest[32];
+            if (calculate_sha256(concat_buf, concat_off, expected_hw_digest)) {
+                out_res->quoteMatchesHardwarePcrs = (memcmp(signed_pcr_digest, expected_hw_digest, 32) == 0);
+            }
+        }
+        if (!sha256_readable || !has_sha256_in_quote) {
+            out_res->quoteMatchesHardwarePcrs = FALSE;
+        }
     }
 
     if (ek_is_transient) {
         tpm_flush_context(h_tbs_context, ek_handle);
     }
     return TRUE;
+}
+
+BOOL tpm_generate_quote_and_verify(TBS_HCONTEXT h_tbs_context, PCCERT_CONTEXT ek_cert, const BYTE* expected_pcr_digest, BOOL* out_quote_verified) {
+    return tpm_quote_internal(h_tbs_context, ek_cert, FALSE, expected_pcr_digest, NULL, out_quote_verified);
+}
+
+BOOL tpm_quote_and_read_pcrs_0_7(TBS_HCONTEXT h_tbs_context, PCCERT_CONTEXT ek_cert, TPM_QUOTE_VERIFICATION_RESULT* out_res) {
+    return tpm_quote_internal(h_tbs_context, ek_cert, TRUE, NULL, out_res, NULL);
+}
+
+static BOOL tpm_get_capability_property(TBS_HCONTEXT h_tbs_context, UINT32 prop_id, UINT32* out_val) {
+    if (!h_tbs_context || !out_val) return FALSE;
+    *out_val = 0;
+
+    BYTE cmd[128];
+    buf_builder b;
+    init_builder(&b, cmd, sizeof(cmd));
+
+    write_16(&b, TPM_ST_NO_SESSIONS);
+    write_32(&b, 0);
+    write_32(&b, TPM_CC_GetCapability);
+    write_32(&b, TPM_CAP_TPM_PROPERTIES);
+    write_32(&b, prop_id);
+    write_32(&b, 1);
+    patch_32(cmd, 2, b.write_pos);
+
+    BYTE resp[512];
+    UINT32 resp_size = sizeof(resp);
+    if (!send_tpm_command(h_tbs_context, cmd, b.write_pos, resp, &resp_size) || resp_size < 23) return FALSE;
+
+    buf_parser p;
+    init_parser(&p, resp, resp_size);
+    read_16(&p); read_32(&p);
+    if (read_32(&p) != 0) return FALSE;
+
+    read_8(&p);
+    if (read_32(&p) != TPM_CAP_TPM_PROPERTIES) return FALSE;
+    UINT32 cnt = read_32(&p);
+    if (cnt < 1 || p.size - p.read_pos < 8) return FALSE;
+    UINT32 returned_prop = read_32(&p);
+    UINT32 val = read_32(&p);
+    if (returned_prop != prop_id) return FALSE;
+    *out_val = val;
+    return TRUE;
+}
+
+static void append_u32_be_chars(char* dst, size_t dst_cap, UINT32 val) {
+    size_t len = strlen(dst);
+    for (int s = 24; s >= 0 && len + 1 < dst_cap; s -= 8) {
+        char ch = (char)((val >> s) & 0xFF);
+        if (ch >= 0x20 && ch <= 0x7E) {
+            dst[len++] = ch;
+        }
+    }
+    dst[len] = '\0';
+}
+
+static void check_pnp_tpm_registry_ids(TPM_HARDWARE_IDENTITY* out_id) {
+    HKEY h_enum = NULL;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\TPM\\Enum", 0, KEY_READ, &h_enum) != ERROR_SUCCESS) {
+        return;
+    }
+
+    WCHAR inst_path[512] = { 0 };
+    DWORD cb_inst = sizeof(inst_path) - sizeof(WCHAR);
+    DWORD dw_type = 0;
+    if (RegQueryValueExW(h_enum, L"0", NULL, &dw_type, (LPBYTE)inst_path, &cb_inst) == ERROR_SUCCESS &&
+        (dw_type == REG_SZ || dw_type == REG_EXPAND_SZ) && inst_path[0]) {
+
+        WCHAR dev_key_path[768];
+        StringCchPrintfW(dev_key_path, _countof(dev_key_path), L"SYSTEM\\CurrentControlSet\\Enum\\%s", inst_path);
+
+        HKEY h_dev = NULL;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, dev_key_path, 0, KEY_READ, &h_dev) == ERROR_SUCCESS) {
+            const wchar_t* val_names[2] = { L"HardwareID", L"CompatibleIDs" };
+            for (int v = 0; v < 2; v++) {
+                WCHAR multi[1024] = { 0 };
+                DWORD cb_multi = sizeof(multi) - 2 * sizeof(WCHAR);
+                if (RegQueryValueExW(h_dev, val_names[v], NULL, &dw_type, (LPBYTE)multi, &cb_multi) == ERROR_SUCCESS &&
+                    (dw_type == REG_MULTI_SZ || dw_type == REG_SZ)) {
+                    for (WCHAR* p = multi; *p; p += wcslen(p) + 1) {
+                        char ansi[256] = { 0 };
+                        WideCharToMultiByte(CP_UTF8, 0, p, -1, ansi, sizeof(ansi), NULL, NULL);
+                        if (ansi[0]) {
+                            if (out_id->pnpHardwareIds[0]) StringCchCatA(out_id->pnpHardwareIds, sizeof(out_id->pnpHardwareIds), "; ");
+                            StringCchCatA(out_id->pnpHardwareIds, sizeof(out_id->pnpHardwareIds), ansi);
+
+                            if (strstr(ansi, "NTC") || strstr(ansi, "NPCT") ||
+                                strstr(ansi, "IFX") || strstr(ansi, "INFC") || strstr(ansi, "SLB96") ||
+                                strstr(ansi, "SMO") || strstr(ansi, "STM") ||
+                                strstr(ansi, "ATML") || strstr(ansi, "WEC") ||
+                                strstr(ansi, "NSZ") || strstr(ansi, "PNP0C31")) {
+                                out_id->pnpDiscreteIndicator = TRUE;
+                            }
+                        }
+                        if (dw_type == REG_SZ) break;
+                    }
+                }
+            }
+            RegCloseKey(h_dev);
+        }
+    }
+    RegCloseKey(h_enum);
+}
+
+BOOL tpm_read_hardware_identity(TPM_HARDWARE_IDENTITY* out_id) {
+    if (!out_id) return FALSE;
+    memset(out_id, 0, sizeof(*out_id));
+
+    TBS_CONTEXT_PARAMS2 params = { 0 };
+    params.version = TBS_CONTEXT_VERSION_TWO;
+    params.includeTpm20 = 1;
+    TBS_HCONTEXT h_tbs = 0;
+
+    if (Tbsi_Context_Create((PCTBS_CONTEXT_PARAMS)&params, &h_tbs) == TBS_SUCCESS) {
+        UINT32 mfg = 0, vtype = 0;
+        if (tpm_get_capability_property(h_tbs, TPM_PT_MANUFACTURER, &mfg)) {
+            out_id->hasDirectCap = TRUE;
+            out_id->manufacturerId = mfg;
+            out_id->manufacturerIdText[0] = (char)((mfg >> 24) & 0xFF);
+            out_id->manufacturerIdText[1] = (char)((mfg >> 16) & 0xFF);
+            out_id->manufacturerIdText[2] = (char)((mfg >> 8) & 0xFF);
+            out_id->manufacturerIdText[3] = (char)(mfg & 0xFF);
+            out_id->manufacturerIdText[4] = '\0';
+            for (int k = 0; k < 4; k++) {
+                if (out_id->manufacturerIdText[k] == '\0') out_id->manufacturerIdText[k] = ' ';
+            }
+            for (int k = 3; k >= 0 && out_id->manufacturerIdText[k] == ' '; k--) {
+                out_id->manufacturerIdText[k] = '\0';
+            }
+        }
+        for (UINT32 p = TPM_PT_VENDOR_STRING_1; p <= TPM_PT_VENDOR_STRING_4; p++) {
+            UINT32 vs = 0;
+            if (tpm_get_capability_property(h_tbs, p, &vs)) {
+                append_u32_be_chars(out_id->vendorString, sizeof(out_id->vendorString), vs);
+            }
+        }
+        if (tpm_get_capability_property(h_tbs, TPM_PT_VENDOR_TPM_TYPE, &vtype)) {
+            out_id->vendorTpmType = vtype;
+        }
+        Tbsip_Context_Close(h_tbs);
+    }
+
+    const DWORD acpi_sig = 0x41435049; 
+    const DWORD tpm2_sig = 0x324D5054; 
+    UINT tbl_sz = GetSystemFirmwareTable(acpi_sig, tpm2_sig, NULL, 0);
+    if (tbl_sz >= 52 && tbl_sz <= 4096) {
+        BYTE* tbl = (BYTE*)malloc(tbl_sz);
+        if (tbl) {
+            if (GetSystemFirmwareTable(acpi_sig, tpm2_sig, tbl, tbl_sz) >= 52 &&
+                memcmp(tbl, "TPM2", 4) == 0) {
+                out_id->hasAcpiTpm2Table = TRUE;
+                memcpy(&out_id->acpiPlatformClass, tbl + 36, 2);
+                memcpy(&out_id->acpiStartMethod, tbl + 48, 4);
+            }
+            free(tbl);
+        }
+    }
+
+    check_pnp_tpm_registry_ids(out_id);
+    return (out_id->hasDirectCap || out_id->hasAcpiTpm2Table);
 }

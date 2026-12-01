@@ -13,15 +13,195 @@ static BOOL match_unicode_name(const uint8_t* ptr, size_t num_chars, const wchar
     return TRUE;
 }
 
+static BOOL str_contains_ci(const char* haystack, const char* needle) {
+    if (!haystack || !needle || !needle[0]) return FALSE;
+    size_t nl = strlen(needle);
+    size_t hl = strlen(haystack);
+    if (nl > hl) return FALSE;
+    for (size_t i = 0; i <= hl - nl; i++) {
+        if (_strnicmp(haystack + i, needle, nl) == 0) return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL is_shim_guid(const uint8_t* guid16) {
+    if (!guid16) return FALSE;
+    /* 605dab50-e046-4300-abb6-3dd810dd8b23 (shim MokList / MokListRT / SbatLevel / MokSBState) */
+    static const uint8_t shim_gv_guid[16] = {
+        0x50, 0xAB, 0x5D, 0x60, 0x46, 0xE0, 0x00, 0x43,
+        0xAB, 0xB6, 0x3D, 0xD8, 0x10, 0xDD, 0x8B, 0x23
+    };
+    /* 605dac50-3784-4652-b2a7-717e91d3da77 (legacy/protocol shim GUID) */
+    static const uint8_t shim_lock_guid[16] = {
+        0x50, 0xAC, 0x5D, 0x60, 0x84, 0x37, 0x52, 0x46,
+        0xB2, 0xA7, 0x71, 0x7E, 0x91, 0xD3, 0xDA, 0x77
+    };
+    return (memcmp(guid16, shim_gv_guid, 16) == 0 || memcmp(guid16, shim_lock_guid, 16) == 0);
+}
+
+static void inspect_efi_signature_list_kek(const uint8_t* var_data, uint64_t data_len, BOOL* out_has_ms_kek) {
+    if (!var_data || data_len < 28 || !out_has_ms_kek) return;
+
+    static const uint8_t efi_cert_x509_guid[16] = {
+        0xA1, 0x59, 0xC0, 0xA5, 0xE4, 0x94, 0xA7, 0x4A,
+        0x87, 0xB5, 0xAB, 0x15, 0x5C, 0x2B, 0xF0, 0x72
+    };
+    static const uint8_t efi_cert_rsa2048_guid[16] = {
+        0x3C, 0x57, 0x66, 0xE8, 0x28, 0x35, 0xDB, 0x4D,
+        0xC7, 0x14, 0xCC, 0x8F, 0xDF, 0xB9, 0x2A, 0x32
+    };
+    /* {77fa9abd-0359-4d32-bd60-28f4e78f784b} Microsoft Secure Boot SignatureOwner GUID */
+    static const uint8_t ms_sb_owner_guid[16] = {
+        0xBD, 0x9A, 0xFA, 0x77, 0x59, 0x03, 0x32, 0x4D,
+        0xBD, 0x60, 0x28, 0xF4, 0xE7, 0x8F, 0x78, 0x4B
+    };
+    /* Microsoft Corporation KEK CA 2011 */
+    static const BYTE ms_kek_2011_sha1[20] = {
+        0x31, 0x59, 0x0B, 0xFD, 0x89, 0xC9, 0xD7, 0x4E, 0xD0, 0x87,
+        0xDF, 0xAC, 0x66, 0x33, 0x4B, 0x39, 0x31, 0x25, 0x4B, 0x30
+    };
+    /* Microsoft Corporation KEK 2K CA 2023 */
+    static const BYTE ms_kek_2023_sha1[20] = {
+        0x45, 0x9A, 0xB6, 0xFB, 0x5E, 0x28, 0x4D, 0x27, 0x2D, 0x5E,
+        0x3E, 0x6A, 0xBC, 0x8E, 0xD6, 0x63, 0x82, 0x9D, 0x63, 0x2B
+    };
+
+    size_t offset = 0;
+    while (offset + 28 <= data_len) {
+        uint32_t list_size = 0, header_size = 0, sig_size = 0;
+        memcpy(&list_size, var_data + offset + 16, 4);
+        memcpy(&header_size, var_data + offset + 20, 4);
+        memcpy(&sig_size, var_data + offset + 24, 4);
+
+        if (list_size < 28 + header_size || offset + list_size > data_len) break;
+
+        if (memcmp(var_data + offset, efi_cert_x509_guid, 16) == 0 && sig_size > 16) {
+            size_t sig_off = offset + 28 + header_size;
+            size_t list_end = offset + list_size;
+            while (sig_off + sig_size <= list_end) {
+                PCCERT_CONTEXT ctx = CertCreateCertificateContext(
+                    X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                    var_data + sig_off + 16,
+                    (DWORD)(sig_size - 16));
+                if (ctx) {
+                    BYTE sha1[20] = { 0 };
+                    DWORD cb_sha1 = sizeof(sha1);
+                    if (CertGetCertificateContextProperty(ctx, CERT_SHA1_HASH_PROP_ID, sha1, &cb_sha1) && cb_sha1 == 20) {
+                        if (memcmp(sha1, ms_kek_2011_sha1, 20) == 0 ||
+                            memcmp(sha1, ms_kek_2023_sha1, 20) == 0) {
+                            *out_has_ms_kek = TRUE;
+                        }
+                    }
+                    CertFreeCertificateContext(ctx);
+                }
+                sig_off += sig_size;
+            }
+        }
+        else if (memcmp(var_data + offset, efi_cert_rsa2048_guid, 16) == 0 && sig_size == 16 + 256) {
+            size_t sig_off = offset + 28 + header_size;
+            size_t list_end = offset + list_size;
+            while (sig_off + sig_size <= list_end) {
+                if (memcmp(var_data + sig_off, ms_sb_owner_guid, 16) == 0) {
+                    *out_has_ms_kek = TRUE;
+                }
+                sig_off += sig_size;
+            }
+        }
+        offset += list_size;
+    }
+}
+
+static void inspect_efi_signature_list_db(
+    const uint8_t* var_data,
+    uint64_t data_len,
+    BOOL* out_has_ms_win_cert,
+    BOOL* out_has_2011_ms_cert)
+{
+    if (!var_data || data_len < 28) return;
+
+    static const uint8_t efi_cert_x509_guid[16] = {
+        0xA1, 0x59, 0xC0, 0xA5, 0xE4, 0x94, 0xA7, 0x4A,
+        0x87, 0xB5, 0xAB, 0x15, 0x5C, 0x2B, 0xF0, 0x72
+    };
+    static const BYTE win_uefi_ca_2023_sha1[20] = {
+        0x45, 0xA0, 0xFA, 0x32, 0x60, 0x47, 0x73, 0xC8, 0x24, 0x33,
+        0xC3, 0xB7, 0xD5, 0x9E, 0x74, 0x66, 0xB3, 0xAC, 0x0C, 0x67
+    };
+    static const BYTE win_pca_2011_sha1[20] = {
+        0x58, 0x0A, 0x6F, 0x4C, 0xC4, 0xE4, 0xB6, 0x69, 0xB9, 0xEB,
+        0xDC, 0x1B, 0x2B, 0x3E, 0x08, 0x7B, 0x80, 0xD0, 0x67, 0x8D
+    };
+    static const BYTE uefi_ca_2011_sha1[20] = {
+        0x46, 0xDE, 0xF6, 0x3B, 0x5C, 0xE6, 0x1C, 0xF8, 0xBA, 0x0D,
+        0xE2, 0xE6, 0x63, 0x9C, 0x10, 0x19, 0xD0, 0xED, 0x14, 0xF3
+    };
+
+    size_t offset = 0;
+    while (offset + 28 <= data_len) {
+        uint32_t list_size = 0, header_size = 0, sig_size = 0;
+        memcpy(&list_size, var_data + offset + 16, 4);
+        memcpy(&header_size, var_data + offset + 20, 4);
+        memcpy(&sig_size, var_data + offset + 24, 4);
+
+        if (list_size < 28 + header_size || offset + list_size > data_len) break;
+
+        if (memcmp(var_data + offset, efi_cert_x509_guid, 16) == 0 && sig_size > 16) {
+            size_t sig_off = offset + 28 + header_size;
+            size_t list_end = offset + list_size;
+            while (sig_off + sig_size <= list_end) {
+                PCCERT_CONTEXT ctx = CertCreateCertificateContext(
+                    X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                    var_data + sig_off + 16,
+                    (DWORD)(sig_size - 16));
+                if (ctx) {
+                    BYTE sha1[20] = { 0 };
+                    DWORD cb_sha1 = sizeof(sha1);
+                    if (CertGetCertificateContextProperty(ctx, CERT_SHA1_HASH_PROP_ID, sha1, &cb_sha1) && cb_sha1 == 20) {
+                        if (memcmp(sha1, win_uefi_ca_2023_sha1, 20) == 0) {
+                            if (out_has_ms_win_cert) *out_has_ms_win_cert = TRUE;
+                        }
+                        else if (memcmp(sha1, win_pca_2011_sha1, 20) == 0) {
+                            if (out_has_ms_win_cert) *out_has_ms_win_cert = TRUE;
+                            if (out_has_2011_ms_cert) *out_has_2011_ms_cert = TRUE;
+                        }
+                        else if (memcmp(sha1, uefi_ca_2011_sha1, 20) == 0) {
+                            if (out_has_2011_ms_cert) *out_has_2011_ms_cert = TRUE;
+                        }
+                    }
+                    CertFreeCertificateContext(ctx);
+                }
+                sig_off += sig_size;
+            }
+        }
+        offset += list_size;
+    }
+}
+
 static BOOL check_pcr7_variable_event(
     const uint8_t* payload,
     uint32_t event_size,
     BOOL* out_is_secure_boot,
     BOOL* out_is_enabled,
+    BOOL* out_is_audit_mode,
+    BOOL* out_audit_enabled,
+    BOOL* out_is_pk,
+    BOOL* out_is_kek,
+    BOOL* out_has_ms_kek,
+    BOOL* out_is_db,
+    BOOL* out_has_ms_win_db,
+    BOOL* out_has_2011_db,
     BOOL* out_is_shim_mok)
 {
     if (out_is_secure_boot) *out_is_secure_boot = FALSE;
     if (out_is_enabled) *out_is_enabled = FALSE;
+    if (out_is_audit_mode) *out_is_audit_mode = FALSE;
+    if (out_audit_enabled) *out_audit_enabled = FALSE;
+    if (out_is_pk) *out_is_pk = FALSE;
+    if (out_is_kek) *out_is_kek = FALSE;
+    if (out_has_ms_kek) *out_has_ms_kek = FALSE;
+    if (out_is_db) *out_is_db = FALSE;
+    if (out_has_ms_win_db) *out_has_ms_win_db = FALSE;
+    if (out_has_2011_db) *out_has_2011_db = FALSE;
     if (out_is_shim_mok) *out_is_shim_mok = FALSE;
     if (!payload || event_size < 32) return FALSE;
 
@@ -29,17 +209,13 @@ static BOOL check_pcr7_variable_event(
         0x61, 0xDF, 0xE4, 0x8B, 0xCA, 0x93, 0xD2, 0x11,
         0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C
     };
-    static const uint8_t shim_lock_guid[16] = {
-        0x50, 0xAC, 0x5D, 0x60, 0x84, 0x37, 0x52, 0x46,
-        0xB2, 0xA7, 0x71, 0x7E, 0x91, 0xD3, 0xDA, 0x77
+    static const uint8_t efi_image_security_database_guid[16] = {
+        0xCB, 0xB2, 0x19, 0xD7, 0x3A, 0x3D, 0x96, 0x45,
+        0xA3, 0xBC, 0xDA, 0xD0, 0x0E, 0x67, 0x65, 0x6F
     };
 
-    if (memcmp(payload, shim_lock_guid, 16) == 0) {
+    if (is_shim_guid(payload)) {
         if (out_is_shim_mok) *out_is_shim_mok = TRUE;
-        return TRUE;
-    }
-
-    if (memcmp(payload, efi_global_variable_guid, 16) != 0) {
         return TRUE;
     }
 
@@ -47,20 +223,43 @@ static BOOL check_pcr7_variable_event(
     memcpy(&name_len, payload + 16, 8);
     memcpy(&data_len, payload + 24, 8);
 
-    if (name_len != 10 && name_len != 11) return TRUE;
-
+    if (name_len > 256) return FALSE;
     size_t name_bytes = (size_t)name_len * sizeof(WCHAR);
     if (32 + name_bytes > event_size || 32 + name_bytes + data_len != event_size) return FALSE;
 
-    if (match_unicode_name(payload + 32, (size_t)name_len, L"SecureBoot", 10)) {
-        if (name_len == 11) {
-            wchar_t term = (wchar_t)(payload[32 + 20] | (payload[32 + 21] << 8));
-            if (term != 0) return TRUE;
+    const uint8_t* name_ptr = payload + 32;
+    const uint8_t* var_data = payload + 32 + name_bytes;
+
+    if (memcmp(payload, efi_global_variable_guid, 16) == 0) {
+        if ((name_len == 10 || (name_len == 11 && name_ptr[20] == 0 && name_ptr[21] == 0)) &&
+            match_unicode_name(name_ptr, (size_t)name_len, L"SecureBoot", 10)) {
+            if (out_is_secure_boot) *out_is_secure_boot = TRUE;
+            if (data_len >= 1 && out_is_enabled) *out_is_enabled = (var_data[0] == 0x01);
         }
-        if (out_is_secure_boot) *out_is_secure_boot = TRUE;
-        if (data_len >= 1) {
-            const uint8_t* var_data = payload + 32 + name_bytes;
-            if (out_is_enabled) *out_is_enabled = (var_data[0] == 0x01);
+        else if ((name_len == 9 || (name_len == 10 && name_ptr[18] == 0 && name_ptr[19] == 0)) &&
+            match_unicode_name(name_ptr, (size_t)name_len, L"AuditMode", 9)) {
+            if (out_is_audit_mode) *out_is_audit_mode = TRUE;
+            if (data_len >= 1 && out_audit_enabled) *out_audit_enabled = (var_data[0] == 0x01);
+        }
+        else if ((name_len == 2 || (name_len == 3 && name_ptr[4] == 0 && name_ptr[5] == 0)) &&
+            match_unicode_name(name_ptr, (size_t)name_len, L"PK", 2)) {
+            if (out_is_pk) *out_is_pk = (data_len >= 28);
+        }
+        else if ((name_len == 3 || (name_len == 4 && name_ptr[6] == 0 && name_ptr[7] == 0)) &&
+            match_unicode_name(name_ptr, (size_t)name_len, L"KEK", 3)) {
+            if (out_is_kek) *out_is_kek = (data_len >= 28);
+            if (data_len >= 28 && out_has_ms_kek) {
+                inspect_efi_signature_list_kek(var_data, data_len, out_has_ms_kek);
+            }
+        }
+    }
+    else if (memcmp(payload, efi_image_security_database_guid, 16) == 0) {
+        if ((name_len == 2 || (name_len == 3 && name_ptr[4] == 0 && name_ptr[5] == 0)) &&
+            match_unicode_name(name_ptr, (size_t)name_len, L"db", 2)) {
+            if (out_is_db) *out_is_db = (data_len >= 28);
+            if (data_len >= 28) {
+                inspect_efi_signature_list_db(var_data, data_len, out_has_ms_win_db, out_has_2011_db);
+            }
         }
     }
 
@@ -143,9 +342,15 @@ static BOOL parse_pcr7_dbx(const uint8_t* payload, uint32_t event_size, BOOL* ou
 static pcr7_authority_type classify_pcr7_authority(
     const uint8_t* payload,
     uint32_t event_size,
-    BOOL* out_is_windows_uefi_ca_2023)
+    BOOL* out_is_windows_uefi_ca_2023,
+    BOOL* out_is_legacy_2011_cert,
+    BOOL* out_is_2023_3p_bootloader_ca,
+    BOOL* out_is_dbx_event)
 {
     if (out_is_windows_uefi_ca_2023) *out_is_windows_uefi_ca_2023 = FALSE;
+    if (out_is_legacy_2011_cert) *out_is_legacy_2011_cert = FALSE;
+    if (out_is_2023_3p_bootloader_ca) *out_is_2023_3p_bootloader_ca = FALSE;
+    if (out_is_dbx_event) *out_is_dbx_event = FALSE;
     if (!payload || event_size < 32) return AUTHORITY_UNKNOWN;
 
     static const uint8_t efi_image_security_database_guid[16] = {
@@ -172,8 +377,11 @@ static pcr7_authority_type classify_pcr7_authority(
     if (32 + name_bytes > event_size || 32 + name_bytes + data_len != event_size) return AUTHORITY_UNKNOWN;
 
     const uint8_t* name_ptr = payload + 32;
-    if (!match_unicode_name(name_ptr, (size_t)name_len, L"db", 2) &&
-        !match_unicode_name(name_ptr, (size_t)name_len, L"dbx", 3)) {
+    if (match_unicode_name(name_ptr, (size_t)name_len, L"dbx", 3)) {
+        if (out_is_dbx_event) *out_is_dbx_event = TRUE;
+        return AUTHORITY_OPTION_ROM_OR_OEM;
+    }
+    if (!match_unicode_name(name_ptr, (size_t)name_len, L"db", 2)) {
         return AUTHORITY_UNKNOWN;
     }
 
@@ -223,12 +431,21 @@ static pcr7_authority_type classify_pcr7_authority(
             return AUTHORITY_WINDOWS_PRODUCTION_PCA;
         }
         if (memcmp(leaf_sha1, win_pca_2011_sha1, 20) == 0) {
+            if (out_is_legacy_2011_cert) *out_is_legacy_2011_cert = TRUE;
             CertFreeCertificateContext(p_cert);
             return AUTHORITY_WINDOWS_PRODUCTION_PCA;
         }
-        if (memcmp(leaf_sha1, uefi_ca_2011_sha1, 20) == 0 ||
-            memcmp(leaf_sha1, uefi_ca_2023_sha1, 20) == 0 ||
-            memcmp(leaf_sha1, oprom_ca_2023_sha1, 20) == 0) {
+        if (memcmp(leaf_sha1, uefi_ca_2011_sha1, 20) == 0) {
+            if (out_is_legacy_2011_cert) *out_is_legacy_2011_cert = TRUE;
+            CertFreeCertificateContext(p_cert);
+            return AUTHORITY_UEFI_CA;
+        }
+        if (memcmp(leaf_sha1, uefi_ca_2023_sha1, 20) == 0) {
+            if (out_is_2023_3p_bootloader_ca) *out_is_2023_3p_bootloader_ca = TRUE;
+            CertFreeCertificateContext(p_cert);
+            return AUTHORITY_UEFI_CA;
+        }
+        if (memcmp(leaf_sha1, oprom_ca_2023_sha1, 20) == 0) {
             CertFreeCertificateContext(p_cert);
             return AUTHORITY_UEFI_CA;
         }
@@ -264,10 +481,26 @@ static pcr7_authority_type classify_pcr7_authority(
                         0xF4, 0x8D, 0x18, 0x28, 0x36, 0xAC, 0x1A, 0x60, 0x08, 0x33,
                         0x80, 0x47, 0xEA, 0x9E, 0xEE, 0x4B, 0x9A, 0x8B, 0x74, 0x90
                     };
+                    static const BYTE ms_rsa_devices_root_2021_sha1[20] = {
+                        0xFE, 0x20, 0xE4, 0x0E, 0xC7, 0x9C, 0x64, 0x69, 0x56, 0x8B,
+                        0xBA, 0x14, 0x76, 0x64, 0xD3, 0x65, 0x0B, 0x9E, 0x27, 0x6D
+                    };
+
+                    char subj[256] = { 0 };
+                    CertGetNameStringA(p_cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, subj, sizeof(subj));
 
                     if (memcmp(root_sha1, ms_root_2010_sha1, 20) == 0 ||
-                        memcmp(root_sha1, ms_root_auth_sha1, 20) == 0) {
-                        result = AUTHORITY_WINDOWS_PRODUCTION_PCA;
+                        memcmp(root_sha1, ms_root_auth_sha1, 20) == 0 ||
+                        memcmp(root_sha1, ms_rsa_devices_root_2021_sha1, 20) == 0) {
+                        if (str_contains_ci(subj, "UEFI CA") && !str_contains_ci(subj, "Windows UEFI CA")) {
+                            result = AUTHORITY_UEFI_CA;
+                        }
+                        else if (str_contains_ci(subj, "Option ROM")) {
+                            result = AUTHORITY_UEFI_CA;
+                        }
+                        else if (str_contains_ci(subj, "Windows")) {
+                            result = AUTHORITY_WINDOWS_PRODUCTION_PCA;
+                        }
                     }
                     else if (memcmp(root_sha1, ms_3p_root_sha1, 20) == 0) {
                         result = AUTHORITY_UEFI_CA;
@@ -282,6 +515,51 @@ static pcr7_authority_type classify_pcr7_authority(
     return result;
 }
 
+static BOOL is_sha1_pcr_trivial_or_capped(const BYTE pcr[20], int pcr_idx) {
+    BYTE zeros[20] = { 0 };
+    if (memcmp(pcr, zeros, 20) == 0) return TRUE;
+
+    if (pcr_idx == 0) {
+        BOOL prefix_zero = TRUE;
+        for (int i = 0; i < 19; i++) {
+            if (pcr[i] != 0) { prefix_zero = FALSE; break; }
+        }
+        if (prefix_zero && pcr[19] <= 4) return TRUE;
+    }
+
+    static const BYTE sep_vals[3][4] = {
+        { 0x00, 0x00, 0x00, 0x00 },
+        { 0x01, 0x00, 0x00, 0x00 },
+        { 0xFF, 0xFF, 0xFF, 0xFF }
+    };
+    BYTE localities[3] = { 0, 3, 4 };
+    int loc_count = (pcr_idx == 0) ? 3 : 1;
+
+    for (int l = 0; l < loc_count; l++) {
+        BYTE base[20] = { 0 };
+        base[19] = localities[l];
+        for (int s = 0; s < 3; s++) {
+            BYTE sep_hash[20];
+            if (calculate_sha1(sep_vals[s], 4, sep_hash)) {
+                BYTE concat[40];
+                memcpy(concat, base, 20);
+                memcpy(concat + 20, sep_hash, 20);
+                BYTE capped[20];
+                if (calculate_sha1(concat, 40, capped) && memcmp(pcr, capped, 20) == 0) {
+                    return TRUE;
+                }
+            }
+        }
+    }
+    return FALSE;
+}
+
+static void print_hex_bytes(const char* prefix, const BYTE* buf, int len) {
+    printf("%s", prefix);
+    for (int i = 0; i < len; i++) printf("%02x", buf[i]);
+    printf("\n");
+}
+
 BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
     if (!ek_cert) return FALSE;
 
@@ -289,6 +567,9 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
     uint32_t pcr7_pre_windows_non_ms_authority_count = 0;
     pcr7_authority_type pcr7_last_authority = AUTHORITY_UNKNOWN;
     BOOL pcr7_last_is_ca_2023 = FALSE;
+    BOOL pcr7_any_2011_cert = FALSE;
+    BOOL pcr7_uefi_ca_2023_bootloader_seen = FALSE;
+    BOOL pcr7_custom_db_authority_seen = FALSE;
 
     BOOL pcr7_separator_seen = FALSE;
     uint32_t pcr7_separator_count = 0;
@@ -296,7 +577,21 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
     BOOL pcr7_authority_after_windows = FALSE;
     BOOL pcr7_secure_boot_enabled = FALSE;
     BOOL pcr7_secure_boot_disabled_seen = FALSE;
+    BOOL pcr7_secure_boot_conflict = FALSE;
+    BOOL pcr7_audit_mode_enabled = FALSE;
+    BOOL pcr7_pk_valid = FALSE;
+    BOOL pcr7_kek_valid = FALSE;
+    BOOL pcr7_kek_has_ms = FALSE;
+    BOOL pcr7_db_valid = FALSE;
+    BOOL pcr7_db_has_ms_win = FALSE;
     BOOL pcr7_dbx_valid = FALSE;
+
+    BOOL startup_locality_seen = FALSE;
+    BOOL pcr0_extended_seen = FALSE;
+    uint8_t startup_locality = 0;
+
+    BOOL spec_has_sha1 = FALSE;
+    BOOL spec_has_sha256 = FALSE;
 
     TBS_CONTEXT_PARAMS2 params = { 0 };
     TBS_HCONTEXT h_tbs_context = 0;
@@ -304,11 +599,9 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
     BYTE* log_buffer = NULL;
     size_t offset = 0;
 
-    uint8_t reconstructed_pcrs[24][32] = { 0 };
-    const uint32_t selected_pcrs[] = { 7 };
-    const uint32_t num_selected_pcrs = sizeof(selected_pcrs) / sizeof(selected_pcrs[0]);
-    uint8_t concatenated_guest_pcrs[sizeof(selected_pcrs) / sizeof(selected_pcrs[0]) * 32] = { 0 };
-    uint8_t expected_pcr_digest[32] = { 0 };
+    uint8_t reconstructed_sha256[24][32] = { 0 };
+    uint8_t reconstructed_sha256_loc0[24][32] = { 0 };
+    uint8_t reconstructed_sha1[24][20] = { 0 };
 
     AlgSizeMap alg_to_size = { 0 };
     alg_to_size.count = 0;
@@ -340,10 +633,10 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
         return FALSE;
     }
 
-    alg_to_size.pairs[0].algId = 0x0004; alg_to_size.pairs[0].digestSize = 20;
+    alg_to_size.pairs[0].algId = TPM_ALG_SHA1; alg_to_size.pairs[0].digestSize = 20;
     alg_to_size.pairs[1].algId = TPM_ALG_SHA256; alg_to_size.pairs[1].digestSize = 32;
-    alg_to_size.pairs[2].algId = 0x000C; alg_to_size.pairs[2].digestSize = 48;
-    alg_to_size.pairs[3].algId = 0x000D; alg_to_size.pairs[3].digestSize = 64;
+    alg_to_size.pairs[2].algId = TPM_ALG_SHA384; alg_to_size.pairs[2].digestSize = 48;
+    alg_to_size.pairs[3].algId = TPM_ALG_SHA512; alg_to_size.pairs[3].digestSize = 64;
     alg_to_size.count = 4;
 
     if (log_size >= sizeof(TCG_PCR_EVENT_HEADER)) {
@@ -360,21 +653,36 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
                     uint32_t num_algs = 0;
                     memcpy(&num_algs, first_event_data + 24, sizeof(num_algs));
                     uint32_t alg_offset = 28;
-                    for (uint32_t j = 0; j < num_algs && alg_to_size.count < MAX_ALG_PAIRS; ++j) {
+                    for (uint32_t j = 0; j < num_algs; ++j) {
                         if (first_header.EventSize - alg_offset < 4) break;
                         uint16_t alg_id = 0, digest_size = 0;
                         memcpy(&alg_id, first_event_data + alg_offset, sizeof(alg_id));
                         memcpy(&digest_size, first_event_data + alg_offset + 2, sizeof(digest_size));
+                        if (alg_id == TPM_ALG_SHA1 && digest_size == 20) spec_has_sha1 = TRUE;
+                        if (alg_id == TPM_ALG_SHA256 && digest_size == 32) spec_has_sha256 = TRUE;
                         if (digest_size > 0 && digest_size <= 64) {
-                            alg_to_size.pairs[alg_to_size.count].algId = alg_id;
-                            alg_to_size.pairs[alg_to_size.count].digestSize = digest_size;
-                            alg_to_size.count++;
+                            BOOL exists = FALSE;
+                            for (uint32_t a = 0; a < alg_to_size.count; ++a) {
+                                if (alg_to_size.pairs[a].algId == alg_id) { exists = TRUE; break; }
+                            }
+                            if (!exists && alg_to_size.count < MAX_ALG_PAIRS) {
+                                alg_to_size.pairs[alg_to_size.count].algId = alg_id;
+                                alg_to_size.pairs[alg_to_size.count].digestSize = digest_size;
+                                alg_to_size.count++;
+                            }
                         }
                         alg_offset += 4;
                     }
                 }
             }
         }
+    }
+
+    if (!spec_has_sha256) {
+        free(log_buffer);
+        printf("[-] TCG2 Spec ID Event03 missing active SHA-256 bank.\n");
+        Tbsip_Context_Close(h_tbs_context);
+        return FALSE;
     }
 
     BOOL log_format_valid = TRUE;
@@ -392,9 +700,10 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
 
         if (digest_count > 16) { log_format_valid = FALSE; break; }
 
-        uint8_t current_sha256_digest[32];
-        memset(current_sha256_digest, 0, sizeof(current_sha256_digest));
+        uint8_t current_sha256_digest[32] = { 0 };
+        uint8_t current_sha1_digest[20] = { 0 };
         BOOL has_sha256_digest = FALSE;
+        BOOL has_sha1_digest = FALSE;
 
         for (uint32_t j = 0; j < digest_count; ++j) {
             if (log_size - offset < 2) { log_format_valid = FALSE; break; }
@@ -418,6 +727,10 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
                 memcpy(current_sha256_digest, log_buffer + offset, 32);
                 has_sha256_digest = TRUE;
             }
+            else if (alg_id == TPM_ALG_SHA1 && size == 20) {
+                memcpy(current_sha1_digest, log_buffer + offset, 20);
+                has_sha1_digest = TRUE;
+            }
             offset += size;
         }
 
@@ -432,46 +745,126 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
         const uint8_t* payload = log_buffer + offset;
         offset += event_size;
 
+        if (match_et(event_type, TCG_ET_NO_ACTION)) {
+            if (pcr_index == 0 && event_size == 17 && memcmp(payload, "StartupLocality\0", 16) == 0) {
+                uint8_t loc = payload[16];
+                if (startup_locality_seen || pcr0_extended_seen || loc > 4) {
+                    log_format_valid = FALSE;
+                    break;
+                }
+                startup_locality_seen = TRUE;
+                startup_locality = loc;
+                reconstructed_sha256[0][31] = loc;
+                reconstructed_sha1[0][19] = loc;
+            }
+            continue;
+        }
+
         if (pcr_index >= 24) continue;
 
-        if (!has_sha256_digest) {
+        if (!has_sha256_digest || (spec_has_sha1 && !has_sha1_digest)) {
             log_format_valid = FALSE;
             break;
         }
 
-        if (pcr_index == 7) {
-            BOOL digest_matches = FALSE;
+        if (pcr_index == 0) pcr0_extended_seen = TRUE;
 
+        if (pcr_index <= 7 && match_et(event_type, TCG_ET_SEPARATOR)) {
+            if (event_size != 4) {
+                log_format_valid = FALSE;
+                break;
+            }
+            uint32_t sep_val = 0;
+            memcpy(&sep_val, payload, 4);
+            if (sep_val == 0xFFFFFFFFU) {
+                printf("[-] Error EV_SEPARATOR (0xFFFFFFFF) in PCR %u.\n", pcr_index);
+                log_format_valid = FALSE;
+                break;
+            }
+            uint8_t sep_sha256[32];
+            if (!calculate_sha256(payload, event_size, sep_sha256) || memcmp(sep_sha256, current_sha256_digest, 32) != 0) {
+                log_format_valid = FALSE;
+                break;
+            }
+            if (has_sha1_digest) {
+                uint8_t sep_sha1[20];
+                if (!calculate_sha1(payload, event_size, sep_sha1) || memcmp(sep_sha1, current_sha1_digest, 20) != 0) {
+                    log_format_valid = FALSE;
+                    break;
+                }
+            }
+        }
+
+        if (pcr_index == 7) {
+            BOOL allowed_type =
+                match_et(event_type, TCG_ET_SEPARATOR) ||
+                match_et(event_type, TCG_ET_EFI_VARIABLE_DRIVER_CONFIG) ||
+                match_et(event_type, TCG_ET_EFI_VARIABLE_AUTHORITY) ||
+                match_et(event_type, TCG_ET_EFI_VARIABLE_BOOT) ||
+                match_et(event_type, TCG_ET_ACTION) ||
+                match_et(event_type, TCG_ET_EFI_ACTION);
+
+            if (!allowed_type) {
+                pcr7_invalid_sequence = TRUE;
+            }
+
+            BOOL digest_matches = FALSE;
             if (match_et(event_type, TCG_ET_EFI_VARIABLE_DRIVER_CONFIG) || match_et(event_type, TCG_ET_SEPARATOR)) {
                 uint8_t computed_payload_digest[32];
-                if (calculate_sha256(payload, event_size, computed_payload_digest)) {
-                    if (memcmp(computed_payload_digest, current_sha256_digest, 32) == 0) {
-                        digest_matches = TRUE;
+                if (calculate_sha256(payload, event_size, computed_payload_digest) &&
+                    memcmp(computed_payload_digest, current_sha256_digest, 32) == 0) {
+                    digest_matches = TRUE;
+                }
+                if (digest_matches && has_sha1_digest) {
+                    uint8_t computed_sha1[20];
+                    if (!calculate_sha1(payload, event_size, computed_sha1) ||
+                        memcmp(computed_sha1, current_sha1_digest, 20) != 0) {
+                        digest_matches = FALSE;
                     }
                 }
             }
             else if (match_et(event_type, TCG_ET_EFI_VARIABLE_AUTHORITY)) {
+                BOOL sha256_auth_var = FALSE;
+                const uint8_t* var_data_ptr = NULL;
+                uint64_t var_data_len = 0;
+
                 if (event_size >= 32) {
                     uint64_t name_len = 0, data_len = 0;
                     memcpy(&name_len, payload + 16, 8);
                     memcpy(&data_len, payload + 24, 8);
-                    size_t name_bytes = (size_t)name_len * sizeof(WCHAR);
-
-                    if (32 + name_bytes + data_len == event_size) {
-                        const uint8_t* var_data = payload + 32 + name_bytes;
-                        uint8_t computed_auth_digest[32];
-                        if (calculate_sha256(var_data, (uint32_t)data_len, computed_auth_digest)) {
-                            if (memcmp(computed_auth_digest, current_sha256_digest, 32) == 0) {
+                    if (name_len <= 256) {
+                        size_t name_bytes = (size_t)name_len * sizeof(WCHAR);
+                        if (32 + name_bytes + data_len == event_size) {
+                            var_data_ptr = payload + 32 + name_bytes;
+                            var_data_len = data_len;
+                            uint8_t computed_auth_digest[32];
+                            if (calculate_sha256(var_data_ptr, (uint32_t)var_data_len, computed_auth_digest) &&
+                                memcmp(computed_auth_digest, current_sha256_digest, 32) == 0) {
                                 digest_matches = TRUE;
+                                sha256_auth_var = TRUE;
                             }
                         }
                     }
                 }
                 if (!digest_matches) {
                     uint8_t computed_fallback[32];
-                    if (calculate_sha256(payload, event_size, computed_fallback)) {
-                        if (memcmp(computed_fallback, current_sha256_digest, 32) == 0) {
-                            digest_matches = TRUE;
+                    if (calculate_sha256(payload, event_size, computed_fallback) &&
+                        memcmp(computed_fallback, current_sha256_digest, 32) == 0) {
+                        digest_matches = TRUE;
+                    }
+                }
+                if (digest_matches && has_sha1_digest) {
+                    uint8_t computed_sha1[20];
+                    if (sha256_auth_var && var_data_ptr) {
+                        if (!calculate_sha1(var_data_ptr, (uint32_t)var_data_len, computed_sha1) ||
+                            memcmp(computed_sha1, current_sha1_digest, 20) != 0) {
+                            digest_matches = FALSE;
+                        }
+                    }
+                    else {
+                        if (!calculate_sha1(payload, event_size, computed_sha1) ||
+                            memcmp(computed_sha1, current_sha1_digest, 20) != 0) {
+                            digest_matches = FALSE;
                         }
                     }
                 }
@@ -492,21 +885,36 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
                 }
             }
             else if (match_et(event_type, TCG_ET_EFI_VARIABLE_DRIVER_CONFIG)) {
-                BOOL is_sb = FALSE, is_enabled = FALSE, is_shim_mok = FALSE;
-                if (!check_pcr7_variable_event(payload, event_size, &is_sb, &is_enabled, &is_shim_mok)) {
+                BOOL is_sb = FALSE, is_enabled = FALSE, is_audit = FALSE, audit_on = FALSE;
+                BOOL is_pk = FALSE, is_kek = FALSE, has_ms_kek = FALSE;
+                BOOL is_db = FALSE, has_ms_db = FALSE, has_2011 = FALSE, is_shim_mok = FALSE;
+
+                if (!check_pcr7_variable_event(payload, event_size,
+                    &is_sb, &is_enabled, &is_audit, &audit_on,
+                    &is_pk, &is_kek, &has_ms_kek,
+                    &is_db, &has_ms_db, &has_2011, &is_shim_mok)) {
                     pcr7_invalid_sequence = TRUE;
                 }
-                if (is_shim_mok) {
-                    pcr7_invalid_sequence = TRUE;
-                }
+                if (is_shim_mok) pcr7_invalid_sequence = TRUE;
+                if (is_audit && audit_on) pcr7_audit_mode_enabled = TRUE;
+                if (is_pk) pcr7_pk_valid = TRUE;
+                if (is_kek) pcr7_kek_valid = TRUE;
+                if (has_ms_kek) pcr7_kek_has_ms = TRUE;
+                if (is_db) pcr7_db_valid = TRUE;
+                if (has_ms_db) pcr7_db_has_ms_win = TRUE;
+                if (has_2011) pcr7_any_2011_cert = TRUE;
+
                 if (is_sb) {
                     if (is_enabled) {
+                        if (pcr7_secure_boot_disabled_seen) pcr7_secure_boot_conflict = TRUE;
                         pcr7_secure_boot_enabled = TRUE;
                     }
                     else {
+                        if (pcr7_secure_boot_enabled) pcr7_secure_boot_conflict = TRUE;
                         pcr7_secure_boot_disabled_seen = TRUE;
                     }
                 }
+
                 BOOL dbx_status = FALSE;
                 if (!parse_pcr7_dbx(payload, event_size, &dbx_status)) {
                     pcr7_invalid_sequence = TRUE;
@@ -516,100 +924,192 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
                 }
             }
             else if (match_et(event_type, TCG_ET_EFI_VARIABLE_AUTHORITY)) {
-                BOOL is_ca_2023 = FALSE;
-                pcr7_authority_type auth = classify_pcr7_authority(payload, event_size, &is_ca_2023);
-                pcr7_last_authority = auth;
-                pcr7_last_is_ca_2023 = is_ca_2023;
-
-                if (auth == AUTHORITY_WINDOWS_PRODUCTION_PCA) {
-                    pcr7_windows_auth_count++;
+                if (event_size >= 16 && is_shim_guid(payload)) {
+                    pcr7_invalid_sequence = TRUE;
                 }
                 else {
-                    if (pcr7_windows_auth_count == 0) {
-                        pcr7_pre_windows_non_ms_authority_count++;
-                    }
-                    else {
-                        pcr7_authority_after_windows = TRUE;
+                    BOOL is_ca_2023 = FALSE, is_2011 = FALSE, is_2023_3p_bl = FALSE, is_dbx = FALSE;
+                    pcr7_authority_type auth = classify_pcr7_authority(
+                        payload, event_size, &is_ca_2023, &is_2011, &is_2023_3p_bl, &is_dbx);
+
+                    if (!is_dbx) {
+                        pcr7_last_authority = auth;
+                        pcr7_last_is_ca_2023 = is_ca_2023;
+                        if (is_2011) pcr7_any_2011_cert = TRUE;
+                        if (is_2023_3p_bl) pcr7_uefi_ca_2023_bootloader_seen = TRUE;
+
+                        if (auth == AUTHORITY_WINDOWS_PRODUCTION_PCA) {
+                            pcr7_windows_auth_count++;
+                        }
+                        else if (auth == AUTHORITY_OPTION_ROM_OR_OEM) {
+                            pcr7_custom_db_authority_seen = TRUE;
+                        }
+                        else if (auth == AUTHORITY_UNKNOWN) {
+                            pcr7_invalid_sequence = TRUE;
+                        }
+                        else {
+                            if (pcr7_windows_auth_count == 0) {
+                                pcr7_pre_windows_non_ms_authority_count++;
+                            }
+                            else {
+                                pcr7_authority_after_windows = TRUE;
+                            }
+                        }
                     }
                 }
             }
         }
 
-        if (has_sha256_digest && !match_et(event_type, TCG_ET_NO_ACTION)) {
+        if (has_sha256_digest) {
             uint8_t concat[64];
-            memcpy(concat, reconstructed_pcrs[pcr_index], 32);
+            memcpy(concat, reconstructed_sha256[pcr_index], 32);
             memcpy(concat + 32, current_sha256_digest, 32);
-            calculate_sha256(concat, 64, reconstructed_pcrs[pcr_index]);
+            calculate_sha256(concat, 64, reconstructed_sha256[pcr_index]);
+
+            memcpy(concat, reconstructed_sha256_loc0[pcr_index], 32);
+            memcpy(concat + 32, current_sha256_digest, 32);
+            calculate_sha256(concat, 64, reconstructed_sha256_loc0[pcr_index]);
+        }
+        if (has_sha1_digest) {
+            uint8_t concat1[40];
+            memcpy(concat1, reconstructed_sha1[pcr_index], 20);
+            memcpy(concat1 + 20, current_sha1_digest, 20);
+            calculate_sha1(concat1, 40, reconstructed_sha1[pcr_index]);
         }
     }
 
     free(log_buffer);
 
     if (!log_format_valid || pcr7_invalid_sequence) {
-        printf("[-] Attestation rejected: Malformed TCG Event Log or invalid PCR 7 sequence.\n");
+        printf("[-] Malformed TCG Event Log or invalid PCR 7 sequence (e.g. shim/MokList/SbatLevel).\n");
         Tbsip_Context_Close(h_tbs_context);
         return FALSE;
     }
 
-    if (!pcr7_secure_boot_enabled || pcr7_secure_boot_disabled_seen) {
-        printf("[-] Attestation rejected: Secure Boot is disabled or modified in PCR 7.\n");
+    if (!pcr7_secure_boot_enabled || pcr7_secure_boot_disabled_seen || pcr7_secure_boot_conflict || pcr7_audit_mode_enabled) {
+        printf("[-] Secure Boot is disabled, in AuditMode, or modified in PCR 7.\n");
         Tbsip_Context_Close(h_tbs_context);
         return FALSE;
     }
 
-    if (!pcr7_dbx_valid) {
-        printf("[-] Attestation rejected: Missing or invalid DBX (revocation list) in PCR 7.\n");
+    if (!pcr7_pk_valid || !pcr7_kek_valid || !pcr7_kek_has_ms || !pcr7_db_valid || !pcr7_db_has_ms_win || !pcr7_dbx_valid) {
+        printf("[-] Missing official Microsoft KEK/db or invalid PK/dbx Secure Boot state in PCR 7.\n");
+        Tbsip_Context_Close(h_tbs_context);
+        return FALSE;
+    }
+
+    if (pcr7_uefi_ca_2023_bootloader_seen) {
+        printf("[-] 3rd-party OS bootloader authority (Microsoft UEFI CA 2023) detected in PCR 7.\n");
+        Tbsip_Context_Close(h_tbs_context);
+        return FALSE;
+    }
+
+    if (pcr7_custom_db_authority_seen) {
+        printf("[-] Non-Microsoft / custom-enrolled db authority executed in PCR 7.\n");
         Tbsip_Context_Close(h_tbs_context);
         return FALSE;
     }
 
     if (pcr7_pre_windows_non_ms_authority_count > 1) {
-        printf("[-] Attestation rejected: Multiple pre-boot authorities detected.\n");
+        printf("[-] Multiple pre-Windows authorities detected in PCR 7.\n");
         Tbsip_Context_Close(h_tbs_context);
         return FALSE;
     }
 
     if (pcr7_authority_after_windows) {
-        printf("[-] Attestation rejected: Unauthorized authority observed after Windows Boot Manager.\n");
+        printf("[-] Unauthorized authority observed after Windows Boot Manager in PCR 7.\n");
         Tbsip_Context_Close(h_tbs_context);
         return FALSE;
     }
 
-    if (pcr7_windows_auth_count == 0) {
-        printf("[-] Attestation rejected: Windows authority missing from PCR 7.\n");
-        Tbsip_Context_Close(h_tbs_context);
-        return FALSE;
-    }
-
-    if (pcr7_last_authority != AUTHORITY_WINDOWS_PRODUCTION_PCA) {
-        printf("[-] Attestation rejected: Terminal authority in PCR 7 is not a genuine Windows authority.\n");
+    if (pcr7_windows_auth_count == 0 || pcr7_last_authority != AUTHORITY_WINDOWS_PRODUCTION_PCA) {
+        printf("[-] Terminal Windows Boot Manager authority missing or invalid in PCR 7.\n");
         Tbsip_Context_Close(h_tbs_context);
         return FALSE;
     }
 
     if (!pcr7_separator_seen || pcr7_separator_count < 1 || pcr7_separator_count > 2) {
-        printf("[-] Attestation rejected: Invalid PCR 7 separator count or separator missing.\n");
+        printf("[-] Invalid PCR 7 separator count or separator missing.\n");
         Tbsip_Context_Close(h_tbs_context);
         return FALSE;
     }
 
-    if (!pcr7_last_is_ca_2023) {
-        printf("[!] Warning: Terminal authority is legacy Windows Production PCA 2011. Updating to Windows UEFI CA 2023 is recommended.\n");
+    if (!pcr7_last_is_ca_2023 || pcr7_any_2011_cert) {
+        printf("[!] System is using legacy 2011 Secure Boot certificates instead of 2023 certificates; bypasses using vulnerable bootloaders might be possible.\n");
     }
 
-    uint32_t offset_concat = 0;
-    for (uint32_t k = 0; k < num_selected_pcrs; ++k) {
-        uint32_t pcr_num = selected_pcrs[k];
-        memcpy(concatenated_guest_pcrs + offset_concat, reconstructed_pcrs[pcr_num], 32);
-        offset_concat += 32;
-    }
-    calculate_sha256(concatenated_guest_pcrs, sizeof(concatenated_guest_pcrs), expected_pcr_digest);
-
-    BOOL quote_verified = FALSE;
-    if (!tpm_generate_quote_and_verify(h_tbs_context, ek_cert, expected_pcr_digest, &quote_verified) || !quote_verified) {
-        printf("[!] Signed TPM Quote does NOT match reconstructed PCR digest.\n");
+    TPM_QUOTE_VERIFICATION_RESULT quote_res = { 0 };
+    if (!tpm_quote_and_read_pcrs_0_7(h_tbs_context, ek_cert, &quote_res)) {
+        printf("[-] Failed to generate or verify dual-bank hardware TPM Quote.\n");
         Tbsip_Context_Close(h_tbs_context);
         return FALSE;
+    }
+
+    if (quote_res.sha1RefusedInQuote) {
+        printf("[-] TPM refused or omitted SHA-1 bank in TPM2_Quote while SHA-1 PCRs are allocated/readable (possible TCG_1_2 / InsecureBoot bypass).\n");
+        Tbsip_Context_Close(h_tbs_context);
+        return FALSE;
+    }
+
+    if (!quote_res.quoteSignatureValid || !quote_res.quoteMatchesHardwarePcrs || !quote_res.sha256Quoted || !quote_res.hwSha256Valid[7]) {
+        printf("[-] Signed TPM Quote failed cryptographic verification against hardware PCRs.\n");
+        Tbsip_Context_Close(h_tbs_context);
+        return FALSE;
+    }
+
+    if (!spec_has_sha1 && quote_res.sha1ReadableViaPcrRead) {
+        for (int p = 0; p <= 7; p++) {
+            if (quote_res.hwSha1Valid[p] && !is_sha1_pcr_trivial_or_capped(quote_res.hwSha1[p], p)) {
+                printf("[-] Hardware TPM SHA-1 PCR %d contains non-trivial boot measurements while TCG2 event log omits SHA-1 (TCG_1_2 / InsecureBoot bypass detected).\n", p);
+                print_hex_bytes("    Hardware SHA-1: ", quote_res.hwSha1[p], 20);
+                Tbsip_Context_Close(h_tbs_context);
+                return FALSE;
+            }
+        }
+    }
+
+    if (memcmp(quote_res.hwSha256[7], reconstructed_sha256[7], 32) != 0) {
+        printf("[-] Hardware SHA-256 PCR 7 does NOT match TCG Event Log PCR 7 (spoofed or stale TCG log).\n");
+        print_hex_bytes("    Hardware PCR 7: ", quote_res.hwSha256[7], 32);
+        print_hex_bytes("    TCG Log  PCR 7: ", reconstructed_sha256[7], 32);
+        Tbsip_Context_Close(h_tbs_context);
+        return FALSE;
+    }
+
+    if (spec_has_sha1) {
+        if (quote_res.hwSha1Valid[7] && memcmp(quote_res.hwSha1[7], reconstructed_sha1[7], 20) != 0) {
+            printf("[-] Cross-bank contradiction in PCR 7 (SHA-256 matches TCG log, SHA-1 diverges — InsecureBoot bypass detected).\n");
+            print_hex_bytes("    Hardware SHA-1 PCR 7: ", quote_res.hwSha1[7], 20);
+            print_hex_bytes("    TCG Log  SHA-1 PCR 7: ", reconstructed_sha1[7], 20);
+            Tbsip_Context_Close(h_tbs_context);
+            return FALSE;
+        }
+        if (quote_res.hwSha256Valid[4] && memcmp(quote_res.hwSha256[4], reconstructed_sha256[4], 32) == 0 &&
+            quote_res.hwSha1Valid[4] && memcmp(quote_res.hwSha1[4], reconstructed_sha1[4], 20) != 0) {
+            printf("[-] Cross-bank contradiction in PCR 4 (SHA-256 matches TCG log, SHA-1 diverges — InsecureBoot bypass detected).\n");
+            print_hex_bytes("    Hardware SHA-1 PCR 4: ", quote_res.hwSha1[4], 20);
+            print_hex_bytes("    TCG Log  SHA-1 PCR 4: ", reconstructed_sha1[4], 20);
+            Tbsip_Context_Close(h_tbs_context);
+            return FALSE;
+        }
+    }
+
+    if (startup_locality > 0 && quote_res.hwSha256Valid[0]) {
+        if (memcmp(quote_res.hwSha256[0], reconstructed_sha256[0], 32) != 0 &&
+            memcmp(quote_res.hwSha256[0], reconstructed_sha256_loc0[0], 32) == 0) {
+            printf("[-] PCR 0 matches Locality 0 replay of a StartupLocality=%u log (TPM2_PCR_Extend spoof detected).\n", startup_locality);
+            Tbsip_Context_Close(h_tbs_context);
+            return FALSE;
+        }
+    }
+
+    for (int p = 0; p <= 6; p++) {
+        if (quote_res.hwSha256Valid[p] && memcmp(quote_res.hwSha256[p], reconstructed_sha256[p], 32) != 0) {
+            printf("[!] Hardware SHA-256 PCR %d does NOT match TCG event log (non-fatal on purpose; some legit mobos behave like this).\n", p);
+        }
+        if (spec_has_sha1 && quote_res.hwSha1Valid[p] && memcmp(quote_res.hwSha1[p], reconstructed_sha1[p], 20) != 0) {
+            printf("[!] Hardware SHA-1 PCR %d does NOT match TCG event log (non-fatal; some legit mobos behave like this).\n", p);
+        }
     }
 
     Tbsip_Context_Close(h_tbs_context);

@@ -445,85 +445,241 @@ BOOL build_cab_trust_stores(HCERTSTORE hCabStore,
     return TRUE;
 }
 
+static BOOL asn1_read_tl(const BYTE* buf, DWORD len, DWORD* pos, BYTE* out_tag, DWORD* out_vlen) {
+    if (!buf || !pos || !out_tag || !out_vlen || *pos >= len) return FALSE;
+    *out_tag = buf[(*pos)++];
+    if (*pos >= len) return FALSE;
+    BYTE b = buf[(*pos)++];
+    if ((b & 0x80) == 0) {
+        *out_vlen = b;
+    }
+    else {
+        BYTE n = b & 0x7F;
+        if (n == 0 || n > 4 || *pos + n > len) return FALSE;
+        DWORD v = 0;
+        for (BYTE i = 0; i < n; i++) {
+            v = (v << 8) | buf[(*pos)++];
+        }
+        *out_vlen = v;
+    }
+    if (*out_vlen > len - *pos) return FALSE;
+    return TRUE;
+}
+
+static BOOL decode_rsa_spki_fallback(const BYTE* pub_bytes, DWORD pub_len, BYTE** outBlob, DWORD* outBlobSize) {
+    if (!pub_bytes || pub_len < 10 || !outBlob || !outBlobSize) return FALSE;
+    *outBlob = NULL;
+    *outBlobSize = 0;
+
+    DWORD pos = 0;
+    BYTE tag = 0;
+    DWORD seq_len = 0;
+    if (!asn1_read_tl(pub_bytes, pub_len, &pos, &tag, &seq_len) || tag != 0x30) return FALSE;
+    DWORD seq_end = pos + seq_len;
+
+    DWORD mod_len = 0;
+    if (!asn1_read_tl(pub_bytes, seq_end, &pos, &tag, &mod_len) || tag != 0x02 || mod_len == 0) return FALSE;
+    const BYTE* mod_ptr = pub_bytes + pos;
+    pos += mod_len;
+    while (mod_len > 1 && mod_ptr[0] == 0x00) {
+        mod_ptr++;
+        mod_len--;
+    }
+
+    DWORD exp_len = 0;
+    if (!asn1_read_tl(pub_bytes, seq_end, &pos, &tag, &exp_len) || tag != 0x02 || exp_len == 0) return FALSE;
+    const BYTE* exp_ptr = pub_bytes + pos;
+    while (exp_len > 1 && exp_ptr[0] == 0x00) {
+        exp_ptr++;
+        exp_len--;
+    }
+
+    if (mod_len > 1024 || exp_len > 64) return FALSE;
+
+    DWORD total_size = (DWORD)sizeof(BCRYPT_RSAKEY_BLOB) + exp_len + mod_len;
+    BYTE* blob = (BYTE*)malloc(total_size);
+    if (!blob) return FALSE;
+
+    BCRYPT_RSAKEY_BLOB* hdr = (BCRYPT_RSAKEY_BLOB*)blob;
+    hdr->Magic = BCRYPT_RSAPUBLIC_MAGIC;
+    hdr->BitLength = mod_len * 8;
+    hdr->cbPublicExp = exp_len;
+    hdr->cbModulus = mod_len;
+    hdr->cbPrime1 = 0;
+    hdr->cbPrime2 = 0;
+
+    memcpy(blob + sizeof(BCRYPT_RSAKEY_BLOB), exp_ptr, exp_len);
+    memcpy(blob + sizeof(BCRYPT_RSAKEY_BLOB) + exp_len, mod_ptr, mod_len);
+
+    *outBlob = blob;
+    *outBlobSize = total_size;
+    return TRUE;
+}
+
+static BOOL is_rsa_spki_oid(const char* oid) {
+    if (!oid) return FALSE;
+    return (strcmp(oid, szOID_RSA_RSA) == 0 ||
+        strcmp(oid, szOID_RSAES_OAEP) == 0 ||
+        strcmp(oid, "1.2.840.113549.1.1.10") == 0);
+}
+
 BOOL export_cert_public_key_blob(PCCERT_CONTEXT cert, BYTE** outBlob, DWORD* outBlobSize) {
     if (!outBlob || !outBlobSize) return FALSE;
     *outBlob = NULL;
     *outBlobSize = 0;
 
     if (!cert || !cert->pCertInfo) return FALSE;
-    if (!cert->pCertInfo->SubjectPublicKeyInfo.Algorithm.pszObjId) return FALSE;
+    const char* oid = cert->pCertInfo->SubjectPublicKeyInfo.Algorithm.pszObjId;
+    if (!oid) return FALSE;
+
+    BOOL is_rsa = is_rsa_spki_oid(oid);
+    BOOL is_ecc = (strcmp(oid, szOID_ECC_PUBLIC_KEY) == 0);
+    if (!is_rsa && !is_ecc) return FALSE;
 
     BCRYPT_KEY_HANDLE hKey = NULL;
     DWORD cb = 0;
 
-    if (!CryptImportPublicKeyInfoEx2(X509_ASN_ENCODING,
+    if (CryptImportPublicKeyInfoEx2(X509_ASN_ENCODING,
         &cert->pCertInfo->SubjectPublicKeyInfo,
         0,
         NULL,
         &hKey)) {
-        return FALSE;
-    }
-
-    LPCWSTR blobType = (strcmp(cert->pCertInfo->SubjectPublicKeyInfo.Algorithm.pszObjId, szOID_RSA_RSA) == 0)
-        ? BCRYPT_RSAPUBLIC_BLOB
-        : BCRYPT_ECCPUBLIC_BLOB;
-
-    if (BCryptExportKey(hKey, NULL, blobType, NULL, 0, &cb, 0) != STATUS_SUCCESS || cb == 0) {
+        LPCWSTR blobType = is_rsa ? BCRYPT_RSAPUBLIC_BLOB : BCRYPT_ECCPUBLIC_BLOB;
+        if (BCryptExportKey(hKey, NULL, blobType, NULL, 0, &cb, 0) == STATUS_SUCCESS && cb > 0) {
+            *outBlob = (BYTE*)malloc(cb);
+            if (*outBlob) {
+                if (BCryptExportKey(hKey, NULL, blobType, *outBlob, cb, outBlobSize, 0) == STATUS_SUCCESS) {
+                    BCryptDestroyKey(hKey);
+                    return TRUE;
+                }
+                free(*outBlob);
+                *outBlob = NULL;
+                *outBlobSize = 0;
+            }
+        }
         BCryptDestroyKey(hKey);
-        return FALSE;
     }
 
-    *outBlob = (BYTE*)malloc(cb);
-    if (!*outBlob) {
-        BCryptDestroyKey(hKey);
-        return FALSE;
+    if (is_rsa) {
+        return decode_rsa_spki_fallback(
+            cert->pCertInfo->SubjectPublicKeyInfo.PublicKey.pbData,
+            cert->pCertInfo->SubjectPublicKeyInfo.PublicKey.cbData,
+            outBlob,
+            outBlobSize);
     }
 
-    if (BCryptExportKey(hKey, NULL, blobType, *outBlob, cb, outBlobSize, 0) != STATUS_SUCCESS) {
-        free(*outBlob);
-        *outBlob = NULL;
-        *outBlobSize = 0;
-        BCryptDestroyKey(hKey);
-        return FALSE;
+    if (is_ecc) {
+        const BYTE* pk = cert->pCertInfo->SubjectPublicKeyInfo.PublicKey.pbData;
+        DWORD pk_len = cert->pCertInfo->SubjectPublicKeyInfo.PublicKey.cbData;
+        if (pk && pk_len >= 65 && pk[0] == 0x04 && ((pk_len - 1) % 2) == 0) {
+            DWORD coord_len = (pk_len - 1) / 2;
+            DWORD magic = 0;
+            if (coord_len == 32) magic = BCRYPT_ECDH_PUBLIC_P256_MAGIC;
+            else if (coord_len == 48) magic = BCRYPT_ECDH_PUBLIC_P384_MAGIC;
+            else if (coord_len == 66) magic = BCRYPT_ECDH_PUBLIC_P521_MAGIC;
+
+            if (magic != 0) {
+                DWORD total = (DWORD)sizeof(BCRYPT_ECCKEY_BLOB) + 2 * coord_len;
+                BYTE* blob = (BYTE*)malloc(total);
+                if (blob) {
+                    BCRYPT_ECCKEY_BLOB* hdr = (BCRYPT_ECCKEY_BLOB*)blob;
+                    hdr->dwMagic = magic;
+                    hdr->cbKey = coord_len;
+                    memcpy(blob + sizeof(BCRYPT_ECCKEY_BLOB), pk + 1, 2 * coord_len);
+                    *outBlob = blob;
+                    *outBlobSize = total;
+                    return TRUE;
+                }
+            }
+        }
     }
 
-    BCRYPT_KEY_HANDLE h_imported = NULL;
-    BCRYPT_ALG_HANDLE h_alg = NULL;
-    if (BCryptOpenAlgorithmProvider(&h_alg, (strcmp(cert->pCertInfo->SubjectPublicKeyInfo.Algorithm.pszObjId, szOID_RSA_RSA) == 0) ? BCRYPT_RSA_ALGORITHM : BCRYPT_ECDSA_P256_ALGORITHM, NULL, 0) == STATUS_SUCCESS) {
-        BCryptImportKeyPair(h_alg, NULL, blobType, &h_imported, *outBlob, *outBlobSize, 0);
-        if (h_imported) BCryptDestroyKey(h_imported);
-        BCryptCloseAlgorithmProvider(h_alg, 0);
-    }
+    return FALSE;
+}
 
-    BCryptDestroyKey(hKey);
-    return TRUE;
+static BOOL rsa_blobs_equal(const BYTE* a, DWORD a_len, const BYTE* b, DWORD b_len) {
+    if (!a || !b || a_len < sizeof(BCRYPT_RSAKEY_BLOB) || b_len < sizeof(BCRYPT_RSAKEY_BLOB)) return FALSE;
+    const BCRYPT_RSAKEY_BLOB* ha = (const BCRYPT_RSAKEY_BLOB*)a;
+    const BCRYPT_RSAKEY_BLOB* hb = (const BCRYPT_RSAKEY_BLOB*)b;
+    if (ha->Magic != BCRYPT_RSAPUBLIC_MAGIC || hb->Magic != BCRYPT_RSAPUBLIC_MAGIC) return FALSE;
+    if (a_len < sizeof(BCRYPT_RSAKEY_BLOB) + ha->cbPublicExp + ha->cbModulus) return FALSE;
+    if (b_len < sizeof(BCRYPT_RSAKEY_BLOB) + hb->cbPublicExp + hb->cbModulus) return FALSE;
+
+    const BYTE* ea = a + sizeof(BCRYPT_RSAKEY_BLOB);
+    DWORD eal = ha->cbPublicExp;
+    while (eal > 1 && ea[0] == 0) { ea++; eal--; }
+
+    const BYTE* eb = b + sizeof(BCRYPT_RSAKEY_BLOB);
+    DWORD ebl = hb->cbPublicExp;
+    while (ebl > 1 && eb[0] == 0) { eb++; ebl--; }
+
+    if (eal != ebl || memcmp(ea, eb, eal) != 0) return FALSE;
+
+    const BYTE* ma = a + sizeof(BCRYPT_RSAKEY_BLOB) + ha->cbPublicExp;
+    DWORD mal = ha->cbModulus;
+    while (mal > 1 && ma[0] == 0) { ma++; mal--; }
+
+    const BYTE* mb = b + sizeof(BCRYPT_RSAKEY_BLOB) + hb->cbPublicExp;
+    DWORD mbl = hb->cbModulus;
+    while (mbl > 1 && mb[0] == 0) { mb++; mbl--; }
+
+    return (mal == mbl && memcmp(ma, mb, mal) == 0);
+}
+
+static BOOL is_ecc_magic_for_size(DWORD magic, DWORD cbKey) {
+    if (cbKey == 32) return (magic == BCRYPT_ECDH_PUBLIC_P256_MAGIC || magic == BCRYPT_ECDSA_PUBLIC_P256_MAGIC);
+    if (cbKey == 48) return (magic == BCRYPT_ECDH_PUBLIC_P384_MAGIC || magic == BCRYPT_ECDSA_PUBLIC_P384_MAGIC);
+    if (cbKey == 66) return (magic == BCRYPT_ECDH_PUBLIC_P521_MAGIC || magic == BCRYPT_ECDSA_PUBLIC_P521_MAGIC);
+    return FALSE;
+}
+
+static BOOL ecc_blobs_equal(const BYTE* a, DWORD a_len, const BYTE* b, DWORD b_len) {
+    if (!a || !b || a_len < sizeof(BCRYPT_ECCKEY_BLOB) || b_len < sizeof(BCRYPT_ECCKEY_BLOB)) return FALSE;
+    const BCRYPT_ECCKEY_BLOB* ha = (const BCRYPT_ECCKEY_BLOB*)a;
+    const BCRYPT_ECCKEY_BLOB* hb = (const BCRYPT_ECCKEY_BLOB*)b;
+    if (ha->cbKey != hb->cbKey || ha->cbKey == 0) return FALSE;
+    if (!is_ecc_magic_for_size(ha->dwMagic, ha->cbKey) || !is_ecc_magic_for_size(hb->dwMagic, hb->cbKey)) return FALSE;
+    if (a_len < sizeof(BCRYPT_ECCKEY_BLOB) + 2 * ha->cbKey) return FALSE;
+    if (b_len < sizeof(BCRYPT_ECCKEY_BLOB) + 2 * hb->cbKey) return FALSE;
+
+    return (memcmp(a + sizeof(BCRYPT_ECCKEY_BLOB), b + sizeof(BCRYPT_ECCKEY_BLOB), 2 * ha->cbKey) == 0);
 }
 
 BOOL ekpub_matches_cert(PCCERT_CONTEXT cert, const BYTE* ekPub, DWORD ekPubSize) {
-    if (!cert || !ekPub || ekPubSize == 0) return FALSE;
+    if (!cert || !ekPub || ekPubSize < sizeof(DWORD)) return FALSE;
 
     BYTE* certBlob = NULL;
     DWORD certBlobSize = 0;
     BOOL ok = FALSE;
 
-    if (export_cert_public_key_blob(cert, &certBlob, &certBlobSize)) {
-        if (certBlob && certBlobSize == ekPubSize) {
-            ok = (memcmp(certBlob, ekPub, ekPubSize) == 0);
+    if (export_cert_public_key_blob(cert, &certBlob, &certBlobSize) && certBlob) {
+        if (certBlobSize == ekPubSize && memcmp(certBlob, ekPub, ekPubSize) == 0) {
+            ok = TRUE;
+        }
+        else {
+            DWORD certMagic = *(const DWORD*)certBlob;
+            DWORD ekMagic = *(const DWORD*)ekPub;
+            if (certMagic == BCRYPT_RSAPUBLIC_MAGIC && ekMagic == BCRYPT_RSAPUBLIC_MAGIC) {
+                ok = rsa_blobs_equal(certBlob, certBlobSize, ekPub, ekPubSize);
+            }
+            else {
+                ok = ecc_blobs_equal(certBlob, certBlobSize, ekPub, ekPubSize);
+            }
         }
         free(certBlob);
     }
     return ok;
 }
 
-BOOL calculate_sha256(const uint8_t* data, uint32_t size, uint8_t outDigest[32]) {
-    if (!outDigest || (!data && size != 0)) return FALSE;
+static BOOL calculate_hash_bcrypt(LPCWSTR alg_id, DWORD digest_len, const uint8_t* data, uint32_t size, uint8_t* outDigest) {
+    if (!alg_id || !outDigest || (!data && size != 0)) return FALSE;
 
     BCRYPT_ALG_HANDLE hAlg = NULL;
     BCRYPT_HASH_HANDLE hHash = NULL;
     DWORD cbObj = 0, cbData = sizeof(DWORD);
     BOOL success = FALSE;
 
-    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, NULL, 0) != STATUS_SUCCESS) {
+    if (BCryptOpenAlgorithmProvider(&hAlg, alg_id, NULL, 0) != STATUS_SUCCESS) {
         return FALSE;
     }
 
@@ -536,7 +692,7 @@ BOOL calculate_sha256(const uint8_t* data, uint32_t size, uint8_t outDigest[32])
                     status = BCryptHashData(hHash, (PUCHAR)data, size, 0);
                 }
                 if (status == STATUS_SUCCESS &&
-                    BCryptFinishHash(hHash, outDigest, 32, 0) == STATUS_SUCCESS) {
+                    BCryptFinishHash(hHash, outDigest, digest_len, 0) == STATUS_SUCCESS) {
                     success = TRUE;
                 }
                 BCryptDestroyHash(hHash);
@@ -547,6 +703,18 @@ BOOL calculate_sha256(const uint8_t* data, uint32_t size, uint8_t outDigest[32])
 
     BCryptCloseAlgorithmProvider(hAlg, 0);
     return success;
+}
+
+BOOL calculate_sha1(const uint8_t* data, uint32_t size, uint8_t outDigest[20]) {
+    return calculate_hash_bcrypt(BCRYPT_SHA1_ALGORITHM, 20, data, size, outDigest);
+}
+
+BOOL calculate_sha256(const uint8_t* data, uint32_t size, uint8_t outDigest[32]) {
+    return calculate_hash_bcrypt(BCRYPT_SHA256_ALGORITHM, 32, data, size, outDigest);
+}
+
+BOOL calculate_sha384(const uint8_t* data, uint32_t size, uint8_t outDigest[48]) {
+    return calculate_hash_bcrypt(BCRYPT_SHA384_ALGORITHM, 48, data, size, outDigest);
 }
 
 BOOL sha256_hex(const BYTE* data, DWORD size, char outHex[65]) {
@@ -566,37 +734,64 @@ BOOL sha256_hex(const BYTE* data, DWORD size, char outHex[65]) {
 BOOL check_issuer_basic_constraints_and_key_usage(PCCERT_CONTEXT cert) {
     if (!cert || !cert->pCertInfo) return FALSE;
 
-    PCERT_EXTENSION ext = CertFindExtension(szOID_BASIC_CONSTRAINTS2,
+    BOOL is_ca = FALSE;
+    PCERT_EXTENSION ext2 = CertFindExtension(szOID_BASIC_CONSTRAINTS2,
         cert->pCertInfo->cExtension,
         cert->pCertInfo->rgExtension);
-    if (!ext || !ext->Value.pbData || ext->Value.cbData == 0) return FALSE;
-
-    CERT_BASIC_CONSTRAINTS2_INFO bc = { 0 };
-    DWORD cb = sizeof(bc);
-    if (!CryptDecodeObjectEx(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-        X509_BASIC_CONSTRAINTS2,
-        ext->Value.pbData,
-        ext->Value.cbData,
-        0,
-        NULL,
-        &bc,
-        &cb)) {
-        return FALSE;
-    }
-    if (!bc.fCA) return FALSE;
-
-    BYTE keyUsage[2] = { 0 };
-    SetLastError(0);
-    if (CertGetIntendedKeyUsage(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-        cert->pCertInfo,
-        keyUsage,
-        sizeof(keyUsage))) {
-        if ((keyUsage[0] & CERT_KEY_CERT_SIGN_KEY_USAGE) == 0) {
+    if (ext2 && ext2->Value.pbData && ext2->Value.cbData > 0) {
+        CERT_BASIC_CONSTRAINTS2_INFO bc = { 0 };
+        DWORD cb = sizeof(bc);
+        if (!CryptDecodeObjectEx(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+            X509_BASIC_CONSTRAINTS2,
+            ext2->Value.pbData,
+            ext2->Value.cbData,
+            0,
+            NULL,
+            &bc,
+            &cb)) {
             return FALSE;
         }
+        is_ca = bc.fCA;
     }
     else {
-        if (GetLastError() != 0) {
+        PCERT_EXTENSION ext1 = CertFindExtension(szOID_BASIC_CONSTRAINTS,
+            cert->pCertInfo->cExtension,
+            cert->pCertInfo->rgExtension);
+        if (!ext1 || !ext1->Value.pbData || ext1->Value.cbData == 0) {
+            return FALSE;
+        }
+        PCERT_BASIC_CONSTRAINTS_INFO bc1 = NULL;
+        DWORD cb = 0;
+        if (!CryptDecodeObjectEx(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+            X509_BASIC_CONSTRAINTS,
+            ext1->Value.pbData,
+            ext1->Value.cbData,
+            CRYPT_DECODE_ALLOC_FLAG,
+            NULL,
+            &bc1,
+            &cb) || !bc1) {
+            return FALSE;
+        }
+        if (bc1->SubjectType.cbData > 0 && bc1->SubjectType.pbData) {
+            is_ca = ((bc1->SubjectType.pbData[0] & CERT_CA_SUBJECT_FLAG) != 0);
+        }
+        LocalFree(bc1);
+    }
+
+    if (!is_ca) return FALSE;
+
+    PCERT_EXTENSION kuExt = CertFindExtension(szOID_KEY_USAGE,
+        cert->pCertInfo->cExtension,
+        cert->pCertInfo->rgExtension);
+    if (kuExt && kuExt->Value.pbData && kuExt->Value.cbData > 0) {
+        BYTE keyUsage[2] = { 0 };
+        if (!CertGetIntendedKeyUsage(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+            cert->pCertInfo,
+            keyUsage,
+            sizeof(keyUsage))) {
+            return FALSE;
+        }
+        if ((keyUsage[0] & CERT_KEY_CERT_SIGN_KEY_USAGE) == 0) {
             return FALSE;
         }
     }
