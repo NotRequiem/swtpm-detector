@@ -24,6 +24,29 @@ static BOOL str_contains_ci(const char* haystack, const char* needle) {
     return FALSE;
 }
 
+static void format_guid_str(const uint8_t g[16], char out[40]) {
+    uint32_t d1 = 0;
+    uint16_t d2 = 0, d3 = 0;
+    memcpy(&d1, g, 4);
+    memcpy(&d2, g + 4, 2);
+    memcpy(&d3, g + 6, 2);
+    StringCchPrintfA(out, 40, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+        d1, d2, d3, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
+}
+
+static void format_utf16_ascii(const uint8_t* ptr, uint64_t num_chars, char* out, size_t out_cap) {
+    if (!out || out_cap == 0) return;
+    out[0] = '\0';
+    if (!ptr || num_chars == 0) return;
+    size_t j = 0;
+    for (uint64_t i = 0; i < num_chars && j + 1 < out_cap; i++) {
+        uint16_t ch = (uint16_t)(ptr[i * 2] | (ptr[i * 2 + 1] << 8));
+        if (ch == 0) break;
+        out[j++] = (ch >= 0x20 && ch <= 0x7E) ? (char)ch : '?';
+    }
+    out[j] = '\0';
+}
+
 static BOOL is_shim_guid(const uint8_t* guid16) {
     if (!guid16) return FALSE;
     /* 605dab50-e046-4300-abb6-3dd810dd8b23 (shim MokList / MokListRT / SbatLevel / MokSBState) */
@@ -37,6 +60,157 @@ static BOOL is_shim_guid(const uint8_t* guid16) {
         0xB2, 0xA7, 0x71, 0x7E, 0x91, 0xD3, 0xDA, 0x77
     };
     return (memcmp(guid16, shim_gv_guid, 16) == 0 || memcmp(guid16, shim_lock_guid, 16) == 0);
+}
+
+static BOOL validate_esl_framing(const uint8_t* var_data, uint64_t data_len) {
+    if (!var_data || data_len < 28) return FALSE;
+    size_t offset = 0;
+    while (offset + 28 <= data_len) {
+        uint32_t list_size = 0, header_size = 0, sig_size = 0;
+        memcpy(&list_size, var_data + offset + 16, 4);
+        memcpy(&header_size, var_data + offset + 20, 4);
+        memcpy(&sig_size, var_data + offset + 24, 4);
+        if (list_size < 28 + header_size || offset + list_size > data_len || sig_size == 0) {
+            return FALSE;
+        }
+        offset += list_size;
+    }
+    return (offset == data_len);
+}
+
+static BOOL validate_single_distro_moklist(const uint8_t* var_data, uint64_t data_len, char* out_cert_subj, size_t out_cap) {
+    if (out_cert_subj && out_cap > 0) out_cert_subj[0] = '\0';
+    if (!var_data || data_len < 28) return FALSE;
+
+    static const uint8_t efi_cert_x509_guid[16] = {
+        0xA1, 0x59, 0xC0, 0xA5, 0xE4, 0x94, 0xA7, 0x4A,
+        0x87, 0xB5, 0xAB, 0x15, 0x5C, 0x2B, 0xF0, 0x72
+    };
+
+    uint32_t x509_count = 0;
+    uint32_t other_count = 0;
+    size_t offset = 0;
+
+    while (offset + 28 <= data_len) {
+        uint32_t list_size = 0, header_size = 0, sig_size = 0;
+        memcpy(&list_size, var_data + offset + 16, 4);
+        memcpy(&header_size, var_data + offset + 20, 4);
+        memcpy(&sig_size, var_data + offset + 24, 4);
+
+        if (list_size < 28 + header_size || offset + list_size > data_len || sig_size <= 16) {
+            return FALSE;
+        }
+
+        uint32_t payload_bytes = list_size - (28 + header_size);
+        if ((payload_bytes % sig_size) != 0) {
+            return FALSE;
+        }
+        uint32_t num_sigs = payload_bytes / sig_size;
+
+        if (memcmp(var_data + offset, efi_cert_x509_guid, 16) == 0) {
+            size_t sig_off = offset + 28 + header_size;
+            for (uint32_t s = 0; s < num_sigs; s++) {
+                PCCERT_CONTEXT ctx = CertCreateCertificateContext(
+                    X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                    var_data + sig_off + 16,
+                    (DWORD)(sig_size - 16));
+                if (!ctx) {
+                    return FALSE;
+                }
+                if (x509_count == 0 && out_cert_subj && out_cap > 0) {
+                    CertGetNameStringA(ctx, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, out_cert_subj, (DWORD)out_cap);
+                }
+                CertFreeCertificateContext(ctx);
+                x509_count++;
+                sig_off += sig_size;
+            }
+        }
+        else {
+            other_count += num_sigs;
+        }
+
+        offset += list_size;
+    }
+
+    if (offset != data_len) return FALSE;
+    return (x509_count == 1 && other_count == 0);
+}
+
+static void inspect_shim_authority_variable(
+    const uint8_t* payload,
+    uint32_t event_size,
+    BOOL* io_sbat_valid,
+    BOOL* io_moklist_single_cert,
+    BOOL* io_mok_tampered,
+    char* out_mok_subj,
+    size_t out_mok_cap)
+{
+    if (!payload || event_size < 32) {
+        *io_mok_tampered = TRUE;
+        return;
+    }
+
+    uint64_t name_len = 0, data_len = 0;
+    memcpy(&name_len, payload + 16, 8);
+    memcpy(&data_len, payload + 24, 8);
+    if (name_len > 256) {
+        *io_mok_tampered = TRUE;
+        return;
+    }
+
+    size_t name_bytes = (size_t)name_len * sizeof(WCHAR);
+    if (32 + name_bytes > event_size || 32 + name_bytes + data_len != event_size) {
+        *io_mok_tampered = TRUE;
+        return;
+    }
+
+    char guid_str[40] = { 0 };
+    char var_name[128] = { 0 };
+    format_guid_str(payload, guid_str);
+    format_utf16_ascii(payload + 32, name_len, var_name, sizeof(var_name));
+    const uint8_t* var_data = payload + 32 + name_bytes;
+
+    if (_stricmp(var_name, "SbatLevel") == 0) {
+        if (data_len >= 12 && memcmp(var_data, "sbat,1,", 7) == 0) {
+            *io_sbat_valid = TRUE;
+        }
+        else {
+            printf("[!] PCR 7 rejected: Invalid or forged shim SbatLevel (%s DataLen=%llu).\n",
+                guid_str, (unsigned long long)data_len);
+            *io_mok_tampered = TRUE;
+        }
+    }
+    else if (_stricmp(var_name, "MokListRT") == 0 || _stricmp(var_name, "MokList") == 0) {
+        if (validate_single_distro_moklist(var_data, data_len, out_mok_subj, out_mok_cap)) {
+            *io_moklist_single_cert = TRUE;
+        }
+        else {
+            printf("[!] PCR 7 rejected: Custom or multiple MOK keys/hashes enrolled in %s (DataLen=%llu).\n",
+                var_name, (unsigned long long)data_len);
+            *io_mok_tampered = TRUE;
+        }
+    }
+    else if (_stricmp(var_name, "MokListXRT") == 0 || _stricmp(var_name, "MokListX") == 0) {
+        if (data_len > 0 && !validate_esl_framing(var_data, data_len)) {
+            printf("[!] PCR 7 rejected: Malformed %s revocation list.\n", var_name);
+            *io_mok_tampered = TRUE;
+        }
+    }
+    else if (_stricmp(var_name, "MokListTrusted") == 0) {
+        if (data_len != 1 || var_data[0] != 0x01) {
+            printf("[!] PCR 7 rejected: MokListTrusted is disabled.\n");
+            *io_mok_tampered = TRUE;
+        }
+    }
+    else if (_stricmp(var_name, "MokSBState") == 0 || _stricmp(var_name, "MokSBStateRT") == 0) {
+        printf("[!] PCR 7 rejected: Shim Secure Boot validation disabled (%s).\n", var_name);
+        *io_mok_tampered = TRUE;
+    }
+    else {
+        printf("[!] PCR 7 rejected: Unexpected shim variable GUID=%s Name='%s' DataLen=%llu.\n",
+            guid_str, var_name[0] ? var_name : "(unknown)", (unsigned long long)data_len);
+        *io_mok_tampered = TRUE;
+    }
 }
 
 static void inspect_efi_signature_list_kek(const uint8_t* var_data, uint64_t data_len, BOOL* out_has_ms_kek) {
@@ -187,7 +361,7 @@ static BOOL check_pcr7_variable_event(
     BOOL* out_is_db,
     BOOL* out_has_ms_win_db,
     BOOL* out_has_2011_db,
-    BOOL* out_is_shim_mok)
+    BOOL* out_is_shim_var)
 {
     if (out_is_secure_boot) *out_is_secure_boot = FALSE;
     if (out_is_enabled) *out_is_enabled = FALSE;
@@ -199,7 +373,7 @@ static BOOL check_pcr7_variable_event(
     if (out_is_db) *out_is_db = FALSE;
     if (out_has_ms_win_db) *out_has_ms_win_db = FALSE;
     if (out_has_2011_db) *out_has_2011_db = FALSE;
-    if (out_is_shim_mok) *out_is_shim_mok = FALSE;
+    if (out_is_shim_var) *out_is_shim_var = FALSE;
     if (!payload || event_size < 32) return FALSE;
 
     static const uint8_t efi_global_variable_guid[16] = {
@@ -212,7 +386,7 @@ static BOOL check_pcr7_variable_event(
     };
 
     if (is_shim_guid(payload)) {
-        if (out_is_shim_mok) *out_is_shim_mok = TRUE;
+        if (out_is_shim_var) *out_is_shim_var = TRUE;
         return TRUE;
     }
 
@@ -402,7 +576,6 @@ static pcr7_authority_type classify_pcr7_authority(
     );
 
     if (!p_cert) {
-        /* Raw hash entry (e.g. Option ROM SHA-256) */
         return AUTHORITY_OPTION_ROM_OR_OEM;
     }
 
@@ -580,6 +753,12 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
     BOOL pcr7_any_2011_cert = FALSE;
     BOOL pcr7_uefi_ca_2023_bootloader_seen = FALSE;
     BOOL pcr7_custom_x509_db_authority_seen = FALSE;
+
+    BOOL pcr7_shim_seen = FALSE;
+    BOOL pcr7_sbat_valid = FALSE;
+    BOOL pcr7_moklist_single_cert = FALSE;
+    BOOL pcr7_mok_tampered = FALSE;
+    char pcr7_mok_subj[256] = { 0 };
 
     BOOL pcr7_separator_seen = FALSE;
     uint32_t pcr7_separator_count = 0;
@@ -865,18 +1044,20 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
             else if (match_et(event_type, TCG_ET_EFI_VARIABLE_DRIVER_CONFIG)) {
                 BOOL is_sb = FALSE, is_enabled = FALSE, is_audit = FALSE, audit_on = FALSE;
                 BOOL is_pk = FALSE, is_kek = FALSE, has_ms_kek = FALSE;
-                BOOL is_db = FALSE, has_ms_db = FALSE, has_2011 = FALSE, is_shim_mok = FALSE;
+                BOOL is_db = FALSE, has_ms_db = FALSE, has_2011 = FALSE, is_shim_var = FALSE;
 
                 if (!check_pcr7_variable_event(payload, event_size,
                     &is_sb, &is_enabled, &is_audit, &audit_on,
                     &is_pk, &is_kek, &has_ms_kek,
-                    &is_db, &has_ms_db, &has_2011, &is_shim_mok)) {
+                    &is_db, &has_ms_db, &has_2011, &is_shim_var)) {
                     printf("[!] PCR 7 error: malformed EFI_VARIABLE_DRIVER_CONFIG event (size %u).\n", event_size);
                     pcr7_invalid_sequence = TRUE;
                 }
-                if (is_shim_mok) {
-                    printf("[!] PCR 7 error: Linux shim variable detected in DRIVER_CONFIG.\n");
-                    pcr7_invalid_sequence = TRUE;
+                if (is_shim_var) {
+                    pcr7_shim_seen = TRUE;
+                    inspect_shim_authority_variable(payload, event_size,
+                        &pcr7_sbat_valid, &pcr7_moklist_single_cert, &pcr7_mok_tampered,
+                        pcr7_mok_subj, sizeof(pcr7_mok_subj));
                 }
                 if (is_audit && audit_on) pcr7_audit_mode_enabled = TRUE;
                 if (is_pk) pcr7_pk_valid = TRUE;
@@ -908,8 +1089,13 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
             }
             else if (match_et(event_type, TCG_ET_EFI_VARIABLE_AUTHORITY)) {
                 if (event_size >= 16 && is_shim_guid(payload)) {
-                    printf("[!] PCR 7 error: Linux shim variable (MokList/SbatLevel) measured in VARIABLE_AUTHORITY.\n");
-                    pcr7_invalid_sequence = TRUE;
+                    pcr7_shim_seen = TRUE;
+                    inspect_shim_authority_variable(payload, event_size,
+                        &pcr7_sbat_valid, &pcr7_moklist_single_cert, &pcr7_mok_tampered,
+                        pcr7_mok_subj, sizeof(pcr7_mok_subj));
+                    if (pcr7_windows_auth_count > 0) {
+                        pcr7_authority_after_windows = TRUE;
+                    }
                 }
                 else {
                     BOOL is_ca_2023 = FALSE, is_2011 = FALSE, is_2023_3p_bl = FALSE, is_custom_x509 = FALSE, is_dbx = FALSE;
@@ -960,7 +1146,7 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
     free(log_buffer);
 
     if (!log_format_valid || pcr7_invalid_sequence) {
-        printf("[-] Attestation rejected: Malformed TCG Event Log or invalid PCR 7 sequence (e.g. shim/MokList/SbatLevel).\n");
+        printf("[-] Attestation rejected: Malformed TCG Event Log or invalid PCR 7 sequence.\n");
         Tbsip_Context_Close(h_tbs_context);
         return FALSE;
     }
@@ -977,8 +1163,15 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
         return FALSE;
     }
 
-    if (pcr7_uefi_ca_2023_bootloader_seen) {
-        printf("[-] Attestation rejected: 3rd-party OS bootloader authority (Microsoft UEFI CA 2023) detected in PCR 7.\n");
+    BOOL clean_shim_dualboot = (pcr7_shim_seen && !pcr7_mok_tampered && pcr7_sbat_valid && pcr7_moklist_single_cert);
+    if (pcr7_shim_seen && !clean_shim_dualboot) {
+        printf("[-] Attestation rejected: Tampered or non-standard shim/MOK configuration detected in PCR 7.\n");
+        Tbsip_Context_Close(h_tbs_context);
+        return FALSE;
+    }
+
+    if (pcr7_uefi_ca_2023_bootloader_seen && !clean_shim_dualboot) {
+        printf("[-] Attestation rejected: 3rd-party OS bootloader authority (Microsoft UEFI CA 2023) without clean dual-boot shim detected in PCR 7.\n");
         Tbsip_Context_Close(h_tbs_context);
         return FALSE;
     }
@@ -989,7 +1182,8 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
         return FALSE;
     }
 
-    if (pcr7_pre_windows_non_ms_authority_count > 1) {
+    uint32_t max_pre_windows_auth = clean_shim_dualboot ? 2 : 1;
+    if (pcr7_pre_windows_non_ms_authority_count > max_pre_windows_auth) {
         printf("[-] Attestation rejected: Multiple pre-Windows authorities detected in PCR 7.\n");
         Tbsip_Context_Close(h_tbs_context);
         return FALSE;
@@ -1011,6 +1205,11 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
         printf("[-] Attestation rejected: Invalid PCR 7 separator count or separator missing.\n");
         Tbsip_Context_Close(h_tbs_context);
         return FALSE;
+    }
+
+    if (clean_shim_dualboot) {
+        printf("[!] Notice: Dual-boot shim/GRUB chain detected in PCR 7 (SbatLevel valid, MokListRT has 1 cert: '%s', no custom MOK entries).\n",
+            pcr7_mok_subj[0] ? pcr7_mok_subj : "unknown");
     }
 
     if (!pcr7_last_is_ca_2023 || pcr7_any_2011_cert) {
