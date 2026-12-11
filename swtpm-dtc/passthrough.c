@@ -792,6 +792,13 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
     uint8_t reconstructed_sha256_loc0[24][32] = { 0 };
     uint8_t reconstructed_sha1[24][20] = { 0 };
 
+    uint8_t pcr4_after_sep_sha1[20] = { 0 };
+    BOOL pcr4_after_sep_sha1_valid = FALSE;
+    BOOL pcr4_bsa_seen = FALSE;
+
+    uint8_t pcr7_post_sep_sha1[64][20] = { 0 };
+    uint32_t pcr7_post_sep_sha1_count = 0;
+
     AlgSizeMap alg_to_size = { 0 };
     alg_to_size.count = 0;
 
@@ -1140,6 +1147,22 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
             memcpy(concat1, reconstructed_sha1[pcr_index], 20);
             memcpy(concat1 + 20, current_sha1_digest, 20);
             calculate_sha1(concat1, 40, reconstructed_sha1[pcr_index]);
+
+            if (pcr_index == 4) {
+                if (match_et(event_type, EV_EFI_BOOT_SERVICES_APPLICATION)) {
+                    pcr4_bsa_seen = TRUE;
+                }
+                else if (match_et(event_type, TCG_ET_SEPARATOR) && !pcr4_bsa_seen) {
+                    memcpy(pcr4_after_sep_sha1, reconstructed_sha1[4], 20);
+                    pcr4_after_sep_sha1_valid = TRUE;
+                }
+            }
+            else if (pcr_index == 7 && pcr7_separator_seen) {
+                if (pcr7_post_sep_sha1_count < 64) {
+                    memcpy(pcr7_post_sep_sha1[pcr7_post_sep_sha1_count], reconstructed_sha1[7], 20);
+                    pcr7_post_sep_sha1_count++;
+                }
+            }
         }
     }
 
@@ -1255,20 +1278,72 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
     }
 
     if (spec_has_sha1) {
-        if (quote_res.hwSha1Valid[7] && memcmp(quote_res.hwSha1[7], reconstructed_sha1[7], 20) != 0) {
-            printf("[-] Attestation rejected: Cross-bank contradiction in PCR 7 (SHA-256 matches TCG log, SHA-1 diverges — InsecureBoot bypass detected).\n");
-            print_hex_bytes("    Hardware SHA-1 PCR 7: ", quote_res.hwSha1[7], 20);
-            print_hex_bytes("    TCG Log  SHA-1 PCR 7: ", reconstructed_sha1[7], 20);
-            Tbsip_Context_Close(h_tbs_context);
-            return FALSE;
+        BOOL pcr4_sha256_matches = (quote_res.hwSha256Valid[4] &&
+            memcmp(quote_res.hwSha256[4], reconstructed_sha256[4], 32) == 0);
+        BOOL pcr4_sha1_matches = (quote_res.hwSha1Valid[4] &&
+            memcmp(quote_res.hwSha1[4], reconstructed_sha1[4], 20) == 0);
+        BOOL pcr4_at_sep_sha1 = (quote_res.hwSha1Valid[4] && pcr4_after_sep_sha1_valid &&
+            memcmp(quote_res.hwSha1[4], pcr4_after_sep_sha1, 20) == 0);
+        BOOL pcr4_sha1_trivial = (quote_res.hwSha1Valid[4] &&
+            is_sha1_pcr_trivial_or_capped(quote_res.hwSha1[4], 4));
+
+        BOOL pcr7_sha1_matches = (!quote_res.hwSha1Valid[7] ||
+            memcmp(quote_res.hwSha1[7], reconstructed_sha1[7], 20) == 0);
+        BOOL pcr7_sha1_trivial = (quote_res.hwSha1Valid[7] &&
+            is_sha1_pcr_trivial_or_capped(quote_res.hwSha1[7], 7));
+        BOOL pcr7_post_sep_matched = FALSE;
+        if (quote_res.hwSha1Valid[7]) {
+            for (uint32_t i = 0; i < pcr7_post_sep_sha1_count; i++) {
+                if (memcmp(quote_res.hwSha1[7], pcr7_post_sep_sha1[i], 20) == 0) {
+                    pcr7_post_sep_matched = TRUE;
+                    break;
+                }
+            }
         }
-        if (quote_res.hwSha256Valid[4] && memcmp(quote_res.hwSha256[4], reconstructed_sha256[4], 32) == 0 &&
-            quote_res.hwSha1Valid[4] && memcmp(quote_res.hwSha1[4], reconstructed_sha1[4], 20) != 0) {
-            printf("[-] Attestation rejected: Cross-bank contradiction in PCR 4 (SHA-256 matches TCG log, SHA-1 diverges — InsecureBoot bypass detected).\n");
-            print_hex_bytes("    Hardware SHA-1 PCR 4: ", quote_res.hwSha1[4], 20);
-            print_hex_bytes("    TCG Log  SHA-1 PCR 4: ", reconstructed_sha1[4], 20);
-            Tbsip_Context_Close(h_tbs_context);
-            return FALSE;
+
+        BOOL pcr2_cross_bank_contradiction = (quote_res.hwSha256Valid[2] &&
+            memcmp(quote_res.hwSha256[2], reconstructed_sha256[2], 32) == 0 &&
+            quote_res.hwSha1Valid[2] &&
+            memcmp(quote_res.hwSha1[2], reconstructed_sha1[2], 20) != 0);
+
+        if (!pcr7_sha1_matches) {
+            BOOL benign_isolated_pcr7_quirk = (pcr4_sha256_matches && pcr4_sha1_matches && !pcr2_cross_bank_contradiction);
+            BOOL benign_sha1_disabled_or_capped = (pcr7_sha1_trivial && (!quote_res.hwSha1Valid[4] || pcr4_sha1_matches || pcr4_sha1_trivial));
+            BOOL benign_sha1_stopped_post_sep = (pcr7_post_sep_matched && (pcr4_sha1_matches || pcr4_at_sep_sha1));
+
+            if (benign_isolated_pcr7_quirk) {
+                printf("[!] Warning: Hardware SHA-1 PCR 7 diverges from TCG log, while SHA-256 PCR 7 and dual-bank PCR 4 match (firmware/BootGuard SHA-1 PCR 7 quirk).\n");
+                print_hex_bytes("    Hardware SHA-1 PCR 7: ", quote_res.hwSha1[7], 20);
+                print_hex_bytes("    TCG Log  SHA-1 PCR 7: ", reconstructed_sha1[7], 20);
+            }
+            else if (benign_sha1_disabled_or_capped || benign_sha1_stopped_post_sep) {
+                printf("[!] Warning: Hardware SHA-1 PCR 7 reflects capped/partial SHA-1 measurement while SHA-256 PCR 7 matches TCG log.\n");
+                print_hex_bytes("    Hardware SHA-1 PCR 7: ", quote_res.hwSha1[7], 20);
+                print_hex_bytes("    TCG Log  SHA-1 PCR 7: ", reconstructed_sha1[7], 20);
+            }
+            else {
+                printf("[-] Attestation rejected: Cross-bank contradiction in PCR 7 (SHA-256 matches TCG log, SHA-1 diverges — InsecureBoot bypass detected).\n");
+                print_hex_bytes("    Hardware SHA-1 PCR 7: ", quote_res.hwSha1[7], 20);
+                print_hex_bytes("    TCG Log  SHA-1 PCR 7: ", reconstructed_sha1[7], 20);
+                if (quote_res.hwSha1Valid[4]) {
+                    print_hex_bytes("    Hardware SHA-1 PCR 4: ", quote_res.hwSha1[4], 20);
+                    print_hex_bytes("    TCG Log  SHA-1 PCR 4: ", reconstructed_sha1[4], 20);
+                }
+                Tbsip_Context_Close(h_tbs_context);
+                return FALSE;
+            }
+        }
+
+        if (pcr4_sha256_matches && quote_res.hwSha1Valid[4] && !pcr4_sha1_matches) {
+            BOOL benign_pcr4_sha1_disabled = (pcr4_sha1_trivial && (!quote_res.hwSha1Valid[7] || pcr7_sha1_trivial));
+            BOOL benign_pcr4_stopped_post_sep = (pcr4_at_sep_sha1 && (pcr7_sha1_matches || pcr7_post_sep_matched));
+            if (!benign_pcr4_sha1_disabled && !benign_pcr4_stopped_post_sep) {
+                printf("[-] Attestation rejected: Cross-bank contradiction in PCR 4 (SHA-256 matches TCG log, SHA-1 diverges — InsecureBoot bypass detected).\n");
+                print_hex_bytes("    Hardware SHA-1 PCR 4: ", quote_res.hwSha1[4], 20);
+                print_hex_bytes("    TCG Log  SHA-1 PCR 4: ", reconstructed_sha1[4], 20);
+                Tbsip_Context_Close(h_tbs_context);
+                return FALSE;
+            }
         }
     }
 
