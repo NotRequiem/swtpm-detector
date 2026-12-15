@@ -24,6 +24,10 @@
 #include <strsafe.h>
 #include <setupapi.h>
 
+#if defined(_M_IX86) || defined(_M_X64) || defined(__x86_64__) || defined(__i386__)
+#include <intrin.h>
+#endif
+
 #ifdef _MSC_VER
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "crypt32.lib")
@@ -220,6 +224,28 @@
 #define EV_EFI_HANDOFF_TABLES2             0x8000000B
 #define EV_EFI_VARIABLE_AUTHORITY          0x800000E0
 
+// i cba to order
+#define TPM_CC_PCR_Allocate                0x0000012B
+#define TPM_CAP_COMMANDS                   0x00000002
+#define TPM_PT_PERMANENT                   0x00000200
+#define TPM_PT_STARTUP_CLEAR               0x00000201
+#define TPM_ALG_SM3_256                    0x0012
+
+#define SIPAEVENTTYPE_CONTAINER_MASK       0x000F0000U
+#define SIPAEVENTTYPE_CONTAINER_VAL        0x00010000U
+#define SIPAEVENT_TRUSTBOUNDARY            0x40010001U
+#define SIPAEVENT_BOOTCOUNTER              0x00020002U
+#define SIPAEVENT_TRANSFER_CONTROL         0x00020003U
+#define SIPAEVENT_BOOTDEBUGGING            0x00040001U
+#define SIPAEVENT_OSKERNELDEBUG            0x00050001U
+#define SIPAEVENT_CODEINTEGRITY            0x00050002U
+#define SIPAEVENT_TESTSIGNING              0x00050003U
+#define SIPAEVENT_SAFEMODE                 0x00050005U
+#define SIPAEVENT_WINPE                    0x00050006U
+#define SIPAEVENT_HYPERVISOR_DEBUG         0x0005000DU
+#define SIPAEVENT_FLIGHTSIGNING            0x00050021U
+#define SIPAEVENT_IMAGEVALIDATED           0x0007000AU
+
 typedef enum {
     AUTHORITY_UNKNOWN = 0,
     AUTHORITY_WINDOWS_PRODUCTION_PCA,
@@ -305,17 +331,28 @@ typedef struct {
     BOOL hasAcpiTpm2Table;
     UINT16 acpiPlatformClass;
     UINT32 acpiStartMethod;
+    BOOL hasAcpiTcpaTable;
+    UINT32 acpiTcpaLaml;
+    UINT64 acpiTcpaLasa;
     BOOL pnpDiscreteIndicator;
     char pnpHardwareIds[512];
 } TPM_HARDWARE_IDENTITY;
 
 typedef struct {
+    BOOL sha1SupportedInTpm;
     BOOL sha1AllocatedInTpm;
     BOOL sha256AllocatedInTpm;
     BOOL sha1ReadableViaPcrRead;
     BOOL sha1Quoted;
     BOOL sha256Quoted;
     BOOL sha1RefusedInQuote;
+    BOOL pcrAllocateImplemented;
+    BOOL hasPermanentFlags;
+    UINT32 tpmPermanentFlags;
+    BOOL hasStartupClearFlags;
+    UINT32 tpmStartupClearFlags;
+    UINT32 quoteResetCount;
+    UINT32 quoteRestartCount;
     BOOL quoteSignatureValid;
     BOOL quoteMatchesHardwarePcrs;
     BYTE hwSha1[24][20];
@@ -440,6 +477,7 @@ BOOL tpm_find_matching_ek_pub(PCCERT_CONTEXT ekCert, BYTE** outEkPub, DWORD* out
 BOOL tpm_compute_amd_ek_lookup_hashes(const BYTE* ekPub, DWORD ekPubSize, char outHex64[65], char outHex32[33]);
 BOOL tpm_generate_quote_and_verify(TBS_HCONTEXT hTbsContext, PCCERT_CONTEXT ekCert, const BYTE* expectedPcrDigest, BOOL* outQuoteVerified);
 BOOL tpm_quote_and_read_pcrs_0_7(TBS_HCONTEXT hTbsContext, PCCERT_CONTEXT ekCert, TPM_QUOTE_VERIFICATION_RESULT* outRes);
+BOOL tpm_quote_and_read_pcrs_0_15(TBS_HCONTEXT hTbsContext, PCCERT_CONTEXT ekCert, TPM_QUOTE_VERIFICATION_RESULT* outRes);
 BOOL tpm_read_hardware_identity(TPM_HARDWARE_IDENTITY* outId);
 BOOL check_and_restrict_dedicated_tpm(PCCERT_CONTEXT ekLeaf, const TPM_HARDWARE_IDENTITY* hwId);
 
