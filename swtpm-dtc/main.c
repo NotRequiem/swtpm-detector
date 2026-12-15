@@ -1041,6 +1041,7 @@ cleanup:
     free_filelist(&g_extracted);
     if (cab) free(cab);
 
+
     printf("Version: v5.4-experimental\n");
     system("pause");
     return ok ? 0 : 1;
