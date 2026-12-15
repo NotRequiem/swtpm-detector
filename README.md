@@ -52,7 +52,7 @@ Each layer is structured to defeat the bypasses used against the previous layer:
 ### 5. TCG 1.2 / SHA-1 Bypass Detection
 - **What is checked:** Dual-bank (`SHA-1` + `SHA-256`) verification against the hardware TPM:
   - Rejects if the TPM refuses/omits the SHA-1 bank in `TPM2_Quote` while SHA-1 PCRs are allocated or readable (`sha1RefusedInQuote`).
-  - Rejects if `Spec ID Event03` advertises SHA-1 while the hardware TPM has no SHA-1 bank allocated, or if `Spec ID Event03` advertises SHA-1 and the TPM has SHA-1 allocated yet the event log omits SHA-1 digests in `PCR 0..7` or `11..14`.
+  - Rejects if `Spec ID Event03` advertises SHA-1 while the hardware TPM has no SHA-1 bank allocated.
   - Rejects if `Spec ID Event03` omits SHA-1 while hardware SHA-1 PCRs `0..15` contain non-trivial (non-zero, non-capped) measurements via `TPM2_PCR_Read`.
   - Detects cross-bank contradictions where `SHA-256` matches the TCG log while `SHA-1` diverges in `PCR 4`, `PCR 7`, or `PCR 2` (tolerating documented isolated `PCR 7` BootGuard quirks only when `PCR 4` and `PCR 2` match in both banks, or when SHA-1 is cleanly capped/stopped at `EV_SEPARATOR`).
   - Enforces `PCR 8..15` SHA-1 consistency when the SHA-1 bank is active.

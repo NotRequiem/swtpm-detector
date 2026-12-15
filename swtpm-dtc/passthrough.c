@@ -1312,7 +1312,6 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
 
     BOOL spec_has_sha1 = FALSE;
     BOOL spec_has_sha256 = FALSE;
-    BOOL missing_sha1_digest_in_log = FALSE;
 
     UINT32 log_size = 0;
     size_t offset = 0;
@@ -1541,10 +1540,6 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
             printf("[!] TCG Log parse error: event (PCR %u, type 0x%08X) lacks SHA-256 digest.\n", pcr_index, event_type);
             log_format_valid = FALSE;
             break;
-        }
-
-        if (spec_has_sha1 && !has_sha1_digest && (pcr_index <= 7 || (pcr_index >= 11 && pcr_index <= 14))) {
-            missing_sha1_digest_in_log = TRUE;
         }
 
         if (pcr_index == 0) pcr0_extended_seen = TRUE;
@@ -2078,13 +2073,6 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
 
     if (spec_has_sha1 && !quote_res.sha1AllocatedInTpm) {
         printf("[-] Attestation rejected: TCG2 Event Log advertises SHA-1 bank, but hardware TPM has no SHA-1 PCR bank allocated.\n");
-        goto cleanup;
-    }
-
-    if (spec_has_sha1 && quote_res.sha1AllocatedInTpm &&
-        (missing_sha1_digest_in_log || pcr_sha1_event_counts[11] == 0 || pcr_sha1_event_counts[12] == 0)) {
-        printf("[-] Attestation rejected: TCG2 Event Log omits required SHA-1 digests while SHA-1 bank is active (missing=%d, pcr11=%u, pcr12=%u).\n",
-            missing_sha1_digest_in_log, pcr_sha1_event_counts[11], pcr_sha1_event_counts[12]);
         goto cleanup;
     }
 
