@@ -1952,8 +1952,8 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
         goto cleanup;
     }
 
-    if (pcr7_non_x509_db_seen && pcr4_distinct_bsa_count > 1) {
-        printf("[-] Attestation rejected: Hash/non-X.509 db authority paired with multiple PCR 4 apps=%u (%s).\n",
+    if (pcr7_non_x509_db_seen && (pcr4_post_sep_bsa_count > 1 || pcr4_pre_sep_external_app_seen)) {
+        printf("[-] Attestation rejected: Hash/non-X.509 db authority paired with external/chained PCR 4 apps=%u (%s).\n",
             pcr4_distinct_bsa_count, diag_non_x509);
         goto cleanup;
     }
@@ -1969,7 +1969,7 @@ BOOL detect_tpm_passthrough(PCCERT_CONTEXT ek_cert) {
         goto cleanup;
     }
 
-    if (pcr7_uefi_ca_seen && (pcr4_distinct_bsa_count > 1 || pcr4_post_sep_bsa_count > 1)) {
+    if (pcr7_uefi_ca_seen && (pcr4_post_sep_bsa_count > 1 || pcr4_pre_sep_external_app_seen)) {
         printf("[-] Attestation rejected: UEFI CA chainloader executed before Windows Boot Manager (PCR 4 distinct_apps=%u, post_sep_apps=%u).\n",
             pcr4_distinct_bsa_count, pcr4_post_sep_bsa_count);
         goto cleanup;
